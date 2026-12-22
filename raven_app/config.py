@@ -129,6 +129,7 @@ def validate_tool(tool_type: str, path_str: str) -> tuple[bool, str]:
         cmd = [resolved, "--help"]
         from raven_app.subprocess_utils import hidden_window_options
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=5,
+                             encoding="utf-8", errors="replace",
                              **hidden_window_options())
         if res.returncode == 0:
             lines = res.stdout.splitlines()
