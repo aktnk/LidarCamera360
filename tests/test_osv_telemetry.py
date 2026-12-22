@@ -6,7 +6,8 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from raven_app import osv_telemetry, workflow
-from raven_app.osv_telemetry import angular_rate_norm, is_osv_telemetry_file, parse_djmd_samples, pb_fields
+from raven_app.osv_telemetry import (angular_rate_norm, camd_payload, is_osv_telemetry_file,
+                                     parse_djmd_samples, pb_fields)
 from raven_app.time_sync import estimate_gyro_time_sync
 from raven_app.workflow import gyro_telemetry_source
 
@@ -39,34 +40,44 @@ def _f(number, value):
     return _key(number, 5) + struct.pack('<f', value)
 
 
-def _sample(stamp_us, quats_wxyz, *, fps=50.0, offset=9.36, header=True):
-    clip = _msg(1, _msg(1, b'dvtm_oq101.proto') + _msg(10, b'Osmo 360')) + _msg(11, _f(1, fps))
+def _sample(stamp_us, quats_wxyz, *, block_start_us=None, seq=0, header=True):
+    clip = _msg(1, _msg(1, b'dvtm_oq101.proto') + _msg(10, b'Osmo 360')) + _msg(10, _u(1, 1000))
     batch = b''.join(_msg(3, b''.join(_f(k + 1, v) for k, v in enumerate(q))) for q in quats_wxyz)
-    attitude = _msg(1, batch + _f(4, offset))           # Osmo 360 wraps the batch once more
-    frame = _msg(1, _u(2, stamp_us)) + _msg(3, _msg(2, attitude))
+    start = stamp_us - 478 if block_start_us is None else block_start_us
+    block = _u(1, start) + _u(2, seq) + batch + _f(4, 7.5)     # Osmo 360 wraps the block in field 1
+    frame = _msg(1, _u(2, stamp_us)) + _msg(3, _msg(2, _msg(1, block)))
     return (_msg(1, clip) if header else b'') + _msg(3, frame)
 
 
-def _rotating_samples(rate_deg_s, seconds, *, fps=50, per_frame=20, offset=9.36, t0_us=294288990,
-                      rate_fn=None):
-    """djmd samples of a camera turning about z; ``rate_fn(t)`` overrides the constant rate."""
-    samples = []
-    dt = 1.0 / (fps * per_frame)
+def _rotating_samples(rate_deg_s, seconds, *, fps=50, per_frame=20, t0_us=294288990, frame_us=None,
+                      imu_us=1000.0, every=1, rate_fn=None):
+    """``(pts, record)`` packets of a camera turning about z.
+
+    ``frame_us`` is the true frame period on the camera clock (the container
+    assumes ``1e6 / fps``); ``every=2`` keeps every other block, like the .LRF;
+    ``rate_fn(t)`` overrides the constant rate (t in camera-clock seconds).
+    """
+    frame_us = 1e6 / fps if frame_us is None else frame_us
+    packets = []
     angle = 0.0
     t_prev = None
     for n in range(int(seconds * fps)):
-        t_frame = n / fps
+        stamp = t0_us + n * frame_us
+        start = t0_us - 478.0 + n * per_frame * imu_us     # blocks tile time on the IMU clock
         quats = []
         for i in range(per_frame):
-            t = t_frame + (i - offset) * dt
+            t = (start + i * imu_us - t0_us) * 1e-6
             rate = rate_fn(t) if rate_fn else rate_deg_s
             if t_prev is not None:
                 angle += np.radians(rate) * (t - t_prev)
             t_prev = t
             x, y, z, w = Rotation.from_euler('z', angle).as_quat()
             quats.append((w, x, y, z))
-        samples.append(_sample(t0_us + round(t_frame * 1e6), quats, fps=fps, offset=offset, header=n == 0))
-    return samples
+        if n % every:
+            continue
+        record = _sample(round(stamp), quats, block_start_us=round(start), seq=680 + n, header=not packets)
+        packets.append((len(packets) * every / fps, record))
+    return packets
 
 
 # --- protobuf reader ---------------------------------------------------------
@@ -85,24 +96,71 @@ def test_pb_fields_rejects_non_messages(junk):
 
 # --- attitude -> rate ---------------------------------------------------------
 
-def test_constant_turn_gives_its_rate_and_frame_relative_times():
+def test_constant_turn_gives_its_rate_and_block_start_times():
     t, q = parse_djmd_samples(_rotating_samples(30.0, 4.0))
     assert len(t) == 4 * 50 * 20
     assert np.all(np.diff(t) > 0)
-    assert t[0] == pytest.approx(-9.36e-3, abs=1e-6)       # first quaternion precedes the first frame
+    assert t[0] == pytest.approx(-478e-6, abs=1e-6)        # the first block starts before its frame
     assert np.median(np.diff(t)) == pytest.approx(1e-3, rel=1e-3)
     tr, rate = angular_rate_norm(t, q)
     assert np.all(np.diff(tr) > 0)
     assert np.degrees(np.median(rate)) == pytest.approx(30.0, rel=0.01)
 
 
+def test_camera_clock_is_mapped_onto_the_container_timeline():
+    # Frames really are 20,000.587 us apart; the container says 20,000 us.
+    packets = _rotating_samples(30.0, 60.0, frame_us=20000.587, imu_us=1000.0293)
+    t, _ = parse_djmd_samples(packets)
+    last_pts = packets[-1][0]
+    assert t[-20] == pytest.approx(last_pts - 478e-6, abs=2e-5)
+    t_raw, _ = parse_djmd_samples(record for _, record in packets)   # no pts: camera clock
+    assert t_raw[-20] - t[-20] == pytest.approx(59.98 * 29.3e-6, rel=0.05)
+
+
+def test_lrf_keeps_every_other_block_and_stays_on_time():
+    osv_t, _ = parse_djmd_samples(_rotating_samples(45.0, 4.0))
+    lrf_t, lrf_q = parse_djmd_samples(_rotating_samples(45.0, 4.0, every=2))
+    assert len(lrf_t) == len(osv_t) // 2
+    assert np.isin(np.round(lrf_t, 6), np.round(osv_t, 6)).all()
+    _, rate = angular_rate_norm(lrf_t, lrf_q)
+    assert np.degrees(np.median(rate)) == pytest.approx(45.0, rel=0.01)
+
+
+def test_imu_period_follows_the_block_starts():
+    t, _ = parse_djmd_samples(_rotating_samples(10.0, 2.0, imu_us=998.76))
+    assert np.median(np.diff(t)) == pytest.approx(998.76e-6, rel=1e-4)
+
+
 def test_samples_without_attitude_are_skipped_and_empty_tracks_raise():
     good = _rotating_samples(10.0, 1.0)
-    empty = _msg(3, _msg(1, _u(2, 123)))                    # second djmd track: header, no sensors
-    t, _ = parse_djmd_samples([b'', b'\xff', empty] + good)
+    empty = _msg(3, _msg(1, _u(2, 123)))                    # second djmd track: no attitude
+    t, _ = parse_djmd_samples([(None, b''), (None, b'\xff'), (0.0, empty)] + good)
     assert len(t) == 50 * 20
     with pytest.raises(ValueError):
         parse_djmd_samples([empty, empty])
+
+
+def test_duplicate_startup_block_is_read_once():
+    packets = _rotating_samples(10.0, 1.0)
+    packets.insert(1, packets[0])
+    t, _ = parse_djmd_samples(packets)
+    assert len(t) == 50 * 20
+
+
+# --- camd box -------------------------------------------------------------------
+
+def _box(kind, payload):
+    return struct.pack('>I4s', 8 + len(payload), kind) + payload
+
+
+def test_camd_payload_is_found_among_the_top_level_boxes(tmp_path):
+    path = tmp_path / 'CAM_1_D.OSV'
+    path.write_bytes(_box(b'ftyp', b'isom') + _box(b'mdat', b'x' * 100) + _box(b'camd', b'telemetry'))
+    assert camd_payload(path) == b'telemetry'
+    path.write_bytes(_box(b'ftyp', b'isom') + _box(b'mdat', b'x' * 100))
+    assert camd_payload(path) is None
+    path.write_bytes(_box(b'ftyp', b'isom') + struct.pack('>I4s', 4096, b'camd') + b'short')
+    assert camd_payload(path) is None
 
 
 def test_rate_recovers_a_known_offset_through_the_gyro_sync():

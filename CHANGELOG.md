@@ -11,9 +11,12 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ### ⏱️ Time sync
 - **DJI Osmo 360 clips sync to the LiDAR IMU like an INSV.** The Osmo 360 writes no raw gyro, so the rotation rate
   comes from the 1 kHz attitude in the `.OSV` metadata track (`raven_app/osv_telemetry.py`) and goes through the
-  same gyro cross-correlation. An exported equirectangular MP4 takes its telemetry from the `.LRF` proxy or `.OSV`
-  beside it when the export is untrimmed; the proxy is read first because it is a twentieth of the size.
-  Checked on two Raven captures: correlation 0.99, the same offset from the `.OSV` and the `.LRF`.
+  same gyro cross-correlation. Each attitude sample is timed from its block start on the camera clock, then mapped
+  onto the video timeline the frames are cut from (the two run 29 ppm apart). The telemetry is read from the small
+  `camd` copy at the end of the file, so a multi-gigabyte `.OSV` takes seconds. An exported equirectangular MP4
+  takes its telemetry from the `.OSV` or `.LRF` proxy beside it when the export is untrimmed.
+  Checked on two Raven captures: correlation 0.99, the same offset from the `.OSV` and the `.LRF`, and the attitude
+  matches the clip's own optical flow at zero lag.
 
 ## [v0.4.0] - 2026-11-23
 
