@@ -288,15 +288,26 @@ def extract_insv_gyro(insv_path: Path):
     return t_cam_s, cam_gyro_norm
 
 
+def extract_camera_gyro(video_path: Path):
+    """Camera gyro norm for time sync: INSV trailer, or DJI Osmo 360 attitude (.OSV/.LRF)."""
+    from raven_app.osv_telemetry import extract_osv_gyro, is_osv_telemetry_file
+    if is_osv_telemetry_file(video_path):
+        return extract_osv_gyro(video_path)
+    return extract_insv_gyro(video_path)
+
+
 def gyro_telemetry_source(video_path: Path) -> Path:
     """The file holding the camera gyro for ``video_path``.
 
-    An equirectangular MP4 exported by Insta360 Studio has no gyro trailer, but the
-    original INSV with the same name sits next to it and shares its time base when
-    the export is untrimmed (same duration).  Anything else is returned unchanged.
+    An equirectangular MP4 exported by Insta360 Studio or DJI Studio has no gyro, but
+    the original recording sits next to it and shares its time base when the export
+    is untrimmed (same duration): an INSV, or a DJI Osmo 360 ``.LRF`` proxy or
+    ``.OSV``.  The proxy is preferred because it holds the same metadata in a
+    twentieth of the bytes.  Anything else is returned unchanged.
     """
+    from raven_app.osv_telemetry import is_osv_telemetry_file
     video_path = Path(video_path)
-    if video_path.suffix.lower() == '.insv':
+    if video_path.suffix.lower() == '.insv' or is_osv_telemetry_file(video_path):
         return video_path
 
     def duration(path):
@@ -311,7 +322,20 @@ def gyro_telemetry_source(video_path: Path) -> Path:
         target = duration(video_path)
     except Exception:
         return video_path
-    for candidate in sorted(video_path.parent.glob(video_path.stem + '*.insv')):
+
+    def dji_rank(path):
+        # An export may append to the recording's name, so either name may extend the other.
+        suffix = path.suffix.lower()
+        if suffix not in ('.lrf', '.osv'):
+            return None
+        if not (path.stem.startswith(video_path.stem) or video_path.stem.startswith(path.stem)):
+            return None
+        return 0 if suffix == '.lrf' else 1
+
+    dji = sorted((rank, p.name, p) for p in video_path.parent.iterdir()
+                 if p.is_file() and (rank := dji_rank(p)) is not None)
+    candidates = sorted(video_path.parent.glob(video_path.stem + '*.insv')) + [p for _, _, p in dji]
+    for candidate in candidates:
         try:
             other = duration(candidate)
         except Exception:
@@ -333,7 +357,7 @@ def auto_sync_imu_gyro(bag_path: Path, insv_path: Path,
     try:
         from rosbags.highlevel import AnyReader
         from raven_app.bag_io import detect_bag_topics
-        t_cam_s, cam_gyro_norm = extract_insv_gyro(insv_path)
+        t_cam_s, cam_gyro_norm = extract_camera_gyro(insv_path)
 
         if not imu_topic:
             detected = detect_bag_topics([bag_path])
