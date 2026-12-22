@@ -386,6 +386,34 @@ def auto_sync_imu_gyro(bag_path: Path, insv_path: Path,
         return None
 
 
+
+def imu_clock_origin(bag_path: Path, imu_topic: str = None) -> Optional[float]:
+    """Header stamp (s) of the first IMU message: the origin of ``auto_sync_imu_gyro``'s LiDAR clock."""
+    try:
+        from rosbags.highlevel import AnyReader
+        from raven_app.bag_io import detect_bag_topics
+        with AnyReader([bag_path]) as reader:
+            if not imu_topic or imu_topic not in {c.topic for c in reader.connections}:
+                imu_topic = detect_bag_topics([bag_path])['imu_topic']
+            connections = [c for c in reader.connections if c.topic == imu_topic]
+            for conn, _, raw in reader.messages(connections=connections):
+                msg = reader.deserialize(raw, conn.msgtype)
+                return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+    except Exception as e:
+        print(f"[!] First IMU timestamp unavailable ({e}).")
+    return None
+
+
+def gyro_dt_in_slam_reference(gyro_dt: float, imu_origin: float, slam_start: float) -> float:
+    """Convert a gyro offset counted from the first IMU message to the SLAM trajectory reference.
+
+    The gyro sync measures LiDAR time from the first IMU message; colorization
+    reads the trajectory at ``t_slam[0] + t_video - dt``. FAST-LIVO2's first
+    pose comes a few hundred milliseconds after the first IMU message, and that
+    delay is added here.
+    """
+    return float(gyro_dt) + (float(slam_start) - float(imu_origin))
+
 def load_lidar_seed_points(dataset_dir: Path, max_points: Optional[int] = None,
                            seed_percent: float = 100.0,
                            preferred_method: Optional[str] = None) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
@@ -4465,11 +4493,22 @@ def execute_unified_workflow(
     active_temp.write_text(json.dumps(active_data, indent=2), encoding='utf-8')
     active_temp.replace(active_manifest)
 
-    # Temporal offset is already directly referenced to SLAM trajectory start
-    # (t_lidar_rel_slam = t_bag - t_slam_start) by sync_via_gyro_cross_correlation.
-    # Avoid adding slam_delay which causes longitudinal drift.
-    if dt_override is None and raw_trj.is_file():
-        print(f"[*] Verified temporal offset in SLAM trajectory reference: Δt = {dt_sync:.4f}s")
+    # The gyro offset counts LiDAR time from the first IMU message; colorization
+    # counts it from the first SLAM pose. Convert once the trajectory exists.
+    # gyro_dt itself (also what the sync cache keeps) stays in the IMU reference.
+    if gyro_dt is not None and raw_trj.is_file():
+        imu_origin = imu_clock_origin(bag_path, imu_topic)
+        if imu_origin is not None:
+            slam_start = float(np.loadtxt(raw_trj, ndmin=2, max_rows=1)[0, 0])
+            dt_sync = gyro_dt_in_slam_reference(gyro_dt, imu_origin, slam_start)
+            print(f"[*] Temporal offset in SLAM trajectory reference: Δt = {dt_sync:.4f}s "
+                  f"(first SLAM pose {slam_start - imu_origin:+.4f}s after the first IMU message)")
+            run_record['resolved_dt_sync_seconds'] = float(dt_sync)
+            run_record['gyro_dt_imu_reference_seconds'] = float(gyro_dt)
+            run_record['slam_start_after_first_imu_seconds'] = float(slam_start - imu_origin)
+            _persist_workflow_run(output_dir, run_record)
+    elif dt_override is None and raw_trj.is_file():
+        print(f"[*] Temporal offset in SLAM trajectory reference: Δt = {dt_sync:.4f}s")
     bag_clocks = _apply_bag_camera_clocks(output_dir, third_cfgs, raw_trj, dt_sync) if raw_trj.is_file() else {}
     if bag_clocks and not has_insv and dt_override is None:
         # Without a primary video the bag camera clock is the main clock, and it is exact.

@@ -6,6 +6,15 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
+## [Unreleased]
+
+### ⏱️ Time sync
+- **The gyro offset is converted to the SLAM trajectory reference.** The gyro cross-correlation counts LiDAR time
+  from the first IMU message, but colorization reads the trajectory from its first pose, which FAST-LIVO2 writes a few
+  hundred milliseconds later. The offset was used unconverted, so every colour was sampled that much early. On two
+  Raven captures the first pose came 0.342 s and 0.339 s after the first IMU message; the converted offsets land
+  within 26 ms and 10 ms of the ones the photometric calibration finds on its own.
+
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing
