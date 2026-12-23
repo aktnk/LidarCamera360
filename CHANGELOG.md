@@ -6,6 +6,17 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
+## [Unreleased]
+
+### 🧍 Person masks
+- **The Vulkan person masker runs on a GPU without Resizable BAR.** Its buffers asked for host-visible device
+  memory, which without a resizable BAR is a window of about 256 MB (214 MB on an RTX 5060 Ti), and the model
+  alone takes 130 MB: every run stopped with `allocate storage-buffer memory failed with VkResult -2`. A buffer
+  that does not fit there now goes to host-visible system memory. On the RTX 5060 Ti it masks 8 fisheye frames in
+  6 s.
+
+---
+
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing

@@ -211,25 +211,37 @@ struct VulkanCompute::Impl {
           "create execution fence");
   }
 
-  uint32_t host_memory_type(uint32_t allowed_bits) const {
+  // Host-visible coherent memory types, best first: device-local (a resizable
+  // BAR, or the small fixed BAR window) before system memory. Without a
+  // resizable BAR that window is only about 256 MB, so an allocation that does
+  // not fit there moves on to the next type instead of failing.
+  std::vector<uint32_t> host_memory_types(uint32_t allowed_bits) const {
     const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkMemoryPropertyFlags preferred =
         required | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    std::vector<uint32_t> types;
     for (uint32_t index = 0; index < memory_properties.memoryTypeCount;
          ++index) {
       const auto flags = memory_properties.memoryTypes[index].propertyFlags;
       if ((allowed_bits & (1u << index)) && (flags & preferred) == preferred)
-        return index;
+        types.push_back(index);
     }
     for (uint32_t index = 0; index < memory_properties.memoryTypeCount;
          ++index) {
       const auto flags = memory_properties.memoryTypes[index].propertyFlags;
-      if ((allowed_bits & (1u << index)) && (flags & required) == required)
-        return index;
+      if ((allowed_bits & (1u << index)) && (flags & required) == required &&
+          !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        types.push_back(index);
     }
-    throw std::runtime_error(
-        "No host-visible coherent Vulkan memory type is available");
+    if (types.empty())
+      throw std::runtime_error(
+          "No host-visible coherent Vulkan memory type is available");
+    return types;
+  }
+
+  uint32_t host_memory_type(uint32_t allowed_bits) const {
+    return host_memory_types(allowed_bits).front();
   }
 
   uint32_t readback_memory_type(uint32_t allowed_bits) const {
@@ -273,11 +285,19 @@ struct VulkanCompute::Impl {
       vkGetBufferMemoryRequirements(device, buffer.handle, &requirements);
       VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
       allocation.allocationSize = requirements.size;
-      allocation.memoryTypeIndex =
-          staging ? readback_memory_type(requirements.memoryTypeBits)
-                  : host_memory_type(requirements.memoryTypeBits);
-      check(vkAllocateMemory(device, &allocation, nullptr, &buffer.memory),
-            "allocate storage-buffer memory");
+      std::vector<uint32_t> types =
+          staging ? std::vector<uint32_t>{readback_memory_type(
+                        requirements.memoryTypeBits)}
+                  : host_memory_types(requirements.memoryTypeBits);
+      VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      for (const uint32_t type : types) {
+        allocation.memoryTypeIndex = type;
+        result = vkAllocateMemory(device, &allocation, nullptr, &buffer.memory);
+        if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            result != VK_ERROR_OUT_OF_HOST_MEMORY)
+          break;
+      }
+      check(result, "allocate storage-buffer memory");
       check(vkBindBufferMemory(device, buffer.handle, buffer.memory, 0),
             "bind storage-buffer memory");
       check(vkMapMemory(device, buffer.memory, 0, size, 0, &buffer.mapped),
