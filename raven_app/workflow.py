@@ -117,8 +117,12 @@ def process_gps_metadata(insv_path, output_dir, formats=('geojson', 'gpx', 'csv'
     return report
 
 
-def extract_insv_frames(insv_path: Path, output_dir: Path, fps: float = 2.0, secondary_insv_path: Optional[Path] = None) -> bool:
-    return extract_insv_frames_pyav(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path)
+def extract_insv_frames(insv_path: Path, output_dir: Path, fps: float = 2.0, secondary_insv_path: Optional[Path] = None,
+                        color_lut: Optional[Path] = None) -> bool:
+    if color_lut is None:
+        return extract_insv_frames_pyav(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path)
+    return extract_insv_frames_pyav(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path,
+                                    color_lut=color_lut)
 
 
 def _workflow_path_snapshot(path):
@@ -3678,6 +3682,7 @@ def execute_unified_workflow(
     mask_margin: float = 0.03,
     mask_config: Path = None,
     operator_radius: float = 0.0,
+    color_lut: Optional[Path] = None,
     photometric: str = "off",
     photometric_params: Path = None,
     third_camera: Optional[Any] = None,
@@ -3736,6 +3741,11 @@ def execute_unified_workflow(
         secondary_insv_path = None
     from raven_app.seed_export import validate_seed_percent
     seed_percent = validate_seed_percent(seed_percent)
+    if color_lut is not None and str(color_lut).strip() in ('', '.'):
+        color_lut = None
+    if color_lut is not None:
+        from raven_app.color_lut import load_color_lut
+        color_lut = load_color_lut(color_lut).path  # fail before SLAM, not after it
     if operator_radius > 0 and not (mask_persons or masks_dir is not None):
         raise ValueError('Operator removal requires person masks; a trajectory radius alone can erase fixed objects')
     if rig_refine not in RIG_REFINE_MODES:
@@ -3933,6 +3943,7 @@ def execute_unified_workflow(
                    'margin': float(mask_margin),
                    'config': _workflow_path_snapshot(mask_config)},
             operator_radius_m=float(operator_radius),
+            color_lut=_workflow_path_snapshot(color_lut),
             photometric={'mode': photometric,
                          'parameters': _workflow_path_snapshot(photometric_params)},
             calibration_file=_workflow_path_snapshot(calib_json),
@@ -4028,7 +4039,8 @@ def execute_unified_workflow(
                 print(f"\n[*] Extracting video frames from Dual-File INSV:\n    Primary (cam0): {insv_path}\n    Secondary (cam1): {secondary_insv_path}")
             else:
                 print(f"\n[*] Extracting video frames from {insv_path}...")
-            if not extract_insv_frames(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path):
+            if not extract_insv_frames(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path,
+                                       color_lut=color_lut):
                 raise RuntimeError("Failed to extract video frames from INSV")
         else:
             print("\n[*] No primary INSV video specified; extracting bag / auxiliary camera frames...")

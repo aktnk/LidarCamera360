@@ -199,11 +199,13 @@ def parse(argv=None):
     video.add_argument('--insv', '--video', dest='insv', type=Path, required=True, help='Path to .insv or .mp4 360 video')
     video.add_argument('--output', type=Path, required=True)
     video.add_argument('--fps', type=positive, default=2.)
+    video.add_argument('--color-lut', type=Path, default=None, help='3D .cube LUT applied to the decoded video before JPEG encoding, e.g. DJI D-Log M or Insta360 I-Log to Rec.709')
     video_preview = sub.add_parser('extract-insv-frame',
                    help='Extract one synchronized sharp lens pair for a mask preview')
     video_preview.add_argument('--insv', '--video', dest='insv', type=Path, required=True, help='Path to .insv or .mp4 360 video')
     video_preview.add_argument('--secondary-insv', dest='secondary_insv', type=Path, default=None,
                                help='Optional secondary .insv file for dual-file cameras (Insta360 ONE RS 360)')
+    video_preview.add_argument('--color-lut', type=Path, default=None, help='3D .cube LUT applied to the decoded video before JPEG encoding, e.g. DJI D-Log M or Insta360 I-Log to Rec.709')
     video_preview.add_argument('--output', type=Path, required=True)
     video_preview.add_argument('--fps', type=positive, default=2.)
     video_preview.add_argument('--index', type=int, required=True,
@@ -399,6 +401,7 @@ def parse(argv=None):
     wf.add_argument('--colmap-export-dir', type=Path,
                     help='Write the COLMAP export to a new directory; existing targets are rejected')
     from raven_app.seed_export import validate_seed_percent
+    wf.add_argument('--color-lut', type=Path, default=None, help='3D .cube LUT applied to the decoded video before JPEG encoding, e.g. DJI D-Log M or Insta360 I-Log to Rec.709')
     wf.add_argument('--seed-percent', type=validate_seed_percent, default=100.0,
                     help='Percentage of LiDAR points exported as the 3DGS seed (default: 100)')
     wf.add_argument('--process-gps', action='store_true', help='Extract GPS metadata automatically; does not infer cloud placement')
@@ -753,11 +756,12 @@ def run(a):
         return 0
     if a.command=='extract-insv':
         from raven_app.video import extract_insv_frames_pyav
-        return 0 if extract_insv_frames_pyav(a.insv, a.output, fps=a.fps) else 2
+        return 0 if extract_insv_frames_pyav(a.insv, a.output, fps=a.fps, color_lut=a.color_lut) else 2
     if a.command=='extract-insv-frame':
         from raven_app.video import extract_video_preview_frame
         return 0 if extract_video_preview_frame(a.insv, a.output, a.index, fps=a.fps,
-                                           secondary_insv_path=getattr(a, 'secondary_insv', None)) else 2
+                                           secondary_insv_path=getattr(a, 'secondary_insv', None),
+                                           color_lut=a.color_lut) else 2
     if a.command=='extract-gps':
         from raven_app.insv_gps import export_gps
         if len({p.stem.casefold() for p in a.insv}) != len(a.insv):
@@ -1214,6 +1218,7 @@ def run(a):
             mask_margin=a.mask_margin,
             mask_config=a.mask_config,
             operator_radius=a.operator_radius,
+            color_lut=a.color_lut,
             photometric=a.photometric,
             photometric_params=a.photometric_params,
             third_camera=a.third_camera,

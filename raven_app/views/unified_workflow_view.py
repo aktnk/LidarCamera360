@@ -231,6 +231,20 @@ class UnifiedWorkflowView(QWidget):
         self.secondary_insv_container.setVisible(False)
         inputs_layout.addWidget(self.secondary_insv_container)
 
+        # Row 2.3: Colour LUT for log footage (applied while frames are extracted)
+        color_lut_row = QHBoxLayout()
+        self.color_lut_label = BodyLabel(tr("Colour LUT (.cube):"))
+        self.color_lut_label.setFixedWidth(170)
+        self.color_lut_input = LineEdit()
+        self.color_lut_input.setPlaceholderText(tr("Optional: log to Rec.709 LUT (e.g. DJI D-Log M)"))
+        self.color_lut_input.setToolTip(tr("Applied to every decoded video frame before it is saved, for footage recorded in a log profile such as DJI D-Log M or Insta360 I-Log. Use the camera maker's .cube LUT."))
+        self.btn_browse_color_lut = PushButton(tr("Browse"), icon=FluentIcon.FOLDER)
+        self.btn_browse_color_lut.clicked.connect(self._browse_color_lut)
+        color_lut_row.addWidget(self.color_lut_label)
+        color_lut_row.addWidget(self.color_lut_input)
+        color_lut_row.addWidget(self.btn_browse_color_lut)
+        inputs_layout.addLayout(color_lut_row)
+
         # Signal connections for INSV
         self.btn_browse_insv.clicked.connect(self._browse_insv)
         self.btn_browse_secondary_insv.clicked.connect(self._browse_secondary_insv)
@@ -1053,6 +1067,7 @@ class UnifiedWorkflowView(QWidget):
             "insv": self.insv_input.text().strip(),
             "dual_insv": bool(self.dual_insv_chk.isChecked()),
             "secondary_insv": self.secondary_insv_input.text().strip(),
+            "color_lut": self.color_lut_input.text().strip(),
             "output_dir": str(ws) if ws is not None else "",
             "deliverables_dir": self.deliverables_dir_input.text().strip(),
             "third_cameras": [cfg.to_dict() for cfg in self.third_camera_configs],
@@ -1120,6 +1135,7 @@ class UnifiedWorkflowView(QWidget):
         self.use_bag_images_chk.setChecked(bool(state.get("use_bag_images", False)))
         self.dual_insv_chk.setChecked(bool(state.get("dual_insv", False)))
         self.secondary_insv_input.setText(str(state.get("secondary_insv", "") or ""))
+        self.color_lut_input.setText(str(state.get("color_lut", "") or ""))
         self.insv_input.setText(str(state.get("insv", "") or ""))
         ws_target = project_dir if project_dir is not None else (state.get("output_dir", "") or None)
         self.set_project_destination(workspace_dir=ws_target, project_file=project_file)
@@ -2353,6 +2369,13 @@ class UnifiedWorkflowView(QWidget):
         temporary.write_text(json.dumps({"cameras": cameras}, indent=2), encoding="utf-8")
         temporary.replace(path)
 
+    def _browse_color_lut(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Select colour LUT"), "", tr("3D LUT (*.cube);;All files (*.*)")
+        )
+        if path:
+            self.color_lut_input.setText(path)
+
     def _browse_photometric_params(self):
         path, _ = QFileDialog.getOpenFileName(
             self, tr("Select photometric parameter JSON"), "", "JSON files (*.json);;All files (*.*)"
@@ -2611,6 +2634,7 @@ class UnifiedWorkflowView(QWidget):
                                     camera_names=self._configured_aux_camera_names(),
                                     auxiliary_sources=self.third_camera_configs,
                                     secondary_insv_path=sec_insv,
+                                    color_lut=self.color_lut_input.text().strip() or None,
                                     profile=self.rig_profile_combo.currentData(),
                                     profile_name=self.rig_profile_combo.currentText())
         if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -3058,6 +3082,10 @@ class UnifiedWorkflowView(QWidget):
 
         if self.dual_insv_chk.isChecked() and self.secondary_insv_input.text().strip():
             args.extend(["--secondary-insv", self.secondary_insv_input.text().strip()])
+
+        color_lut = self.color_lut_input.text().strip()
+        if color_lut:
+            args.extend(["--color-lut", color_lut])
 
         if self.image_bag_input.text().strip():
             args.extend(["--image-bag", self.image_bag_input.text().strip()])
@@ -3775,6 +3803,10 @@ class UnifiedWorkflowView(QWidget):
         self.photometric_params_input.setPlaceholderText(tr("Optional fitted JSON file"))
         self.photometric_params_btn.setText(tr("Browse"))
         self._update_photometric_controls()
+        self.color_lut_label.setText(tr("Colour LUT (.cube):"))
+        self.color_lut_input.setPlaceholderText(tr("Optional: log to Rec.709 LUT (e.g. DJI D-Log M)"))
+        self.color_lut_input.setToolTip(tr("Applied to every decoded video frame before it is saved, for footage recorded in a log profile such as DJI D-Log M or Insta360 I-Log. Use the camera maker's .cube LUT."))
+        self.btn_browse_color_lut.setText(tr("Browse"))
 
         self.recalibrate_chk.setText(tr("Auto-Recalibrate Spatial Extrinsics from SfM Alignment"))
         self.rig_profile_label.setText(tr("Rig profile:"))

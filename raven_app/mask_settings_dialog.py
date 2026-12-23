@@ -402,13 +402,15 @@ class MaskSettingsDialog(QDialog):
 
     def __init__(self, dataset_dir, config=None, parent=None, model_path=None,
                  backend='vulkan', insv_path=None, fps=2.0, camera_names=(),
-                 auxiliary_sources=(), secondary_insv_path=None, profile=None, profile_name=None):
+                 auxiliary_sources=(), secondary_insv_path=None, profile=None, profile_name=None,
+                 color_lut=None):
         super().__init__(parent)
         self.profile = profile
         self.profile_name = profile_name or (Path(str(profile)).stem if profile else None)
         self.saved_to_profile = None
         self.insv_path = Path(insv_path) if insv_path else None
         self.secondary_insv_path = Path(secondary_insv_path) if secondary_insv_path else None
+        self.color_lut = Path(color_lut) if color_lut else None
         if self.insv_path:
             from raven_app.video import normalize_dual_insv_pair
             self.insv_path, self.secondary_insv_path = normalize_dual_insv_pair(self.insv_path, self.secondary_insv_path)
@@ -437,7 +439,7 @@ class MaskSettingsDialog(QDialog):
                 self._is_equirectangular = True
         self._lazy_video_preview = bool(
             self.insv_path is not None
-            and not has_cached_frame_extraction(self.insv_path, self.dataset_dir, self.fps, secondary_insv_path=self.secondary_insv_path)
+            and not self._has_cached_frames(has_cached_frame_extraction)
         )
         self.config = normalize_mask_config(config)
         self.auxiliary_sources = {}
@@ -824,6 +826,14 @@ class MaskSettingsDialog(QDialog):
                 current=index + 1, total=len(self._video_preview_timeline)))
         self._frame_extraction_timer.start(0 if immediate else self._frame_extraction_timer.interval())
 
+    def _has_cached_frames(self, has_cached_frame_extraction):
+        try:
+            return has_cached_frame_extraction(self.insv_path, self.dataset_dir, self.fps,
+                                               secondary_insv_path=self.secondary_insv_path,
+                                               color_lut=self.color_lut)
+        except (OSError, ValueError):  # an unreadable LUT: preview on demand, the workflow will report it
+            return False
+
     def _start_selected_video_frame_extraction(self):
         if self._frame_extraction_process is not None or self.insv_path is None:
             return
@@ -848,6 +858,8 @@ class MaskSettingsDialog(QDialog):
         ])
         if self.secondary_insv_path:
             arguments.extend(['--secondary-insv', str(self.secondary_insv_path)])
+        if self.color_lut:
+            arguments.extend(['--color-lut', str(self.color_lut)])
         process = QProcess(self)
         self._frame_extraction_process = process
         self._frame_extraction_index = index

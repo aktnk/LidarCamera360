@@ -14,6 +14,7 @@ import time
 import cv2
 import numpy as np
 
+from raven_app.color_lut import LutRenderer, frame_to_bgr, load_color_lut
 from raven_app.insv_telemetry import trailer_record
 
 
@@ -202,21 +203,32 @@ def _frame_sharpness(frame):
     return float(cv2.Laplacian(small.to_ndarray(), cv2.CV_32F, ksize=1).var())
 
 
-def _write_pair(stage, number, frames, jpeg_quality):
+def _write_pair(stage, number, frames, jpeg_quality, lut_renderer=None):
     for lens, frame in enumerate(frames):
-        image = frame.to_ndarray(format='bgr24')
+        image = frame_to_bgr(frame, lut_renderer)
         ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
         if not ok:
             raise IOError('JPEG encoding failed')
         encoded.tofile(stage / f'cam{lens}/frame_{number:06d}.jpg')
 
 
-def _frame_extraction_signature(insv_path, fps, sharp_window, jpeg_quality, secondary_insv_path=None):
+def _color_lut(color_lut):
+    """Resolve an optional LUT argument (path or loaded ColorLut) once, before any decoding."""
+    if color_lut is None or color_lut == '':
+        return None
+    return color_lut if hasattr(color_lut, 'sha256') else load_color_lut(color_lut)
+
+
+def _frame_extraction_signature(insv_path, fps, sharp_window, jpeg_quality, secondary_insv_path=None,
+                                color_lut=None):
     source = Path(insv_path)
     stat = source.stat()
     sig = dict(source=str(source.resolve()), size=stat.st_size,
                mtime_ns=stat.st_mtime_ns, fps=fps, sharp_window=sharp_window,
                jpeg_quality=jpeg_quality, version=4)
+    if color_lut is not None:
+        # Only when a LUT is used, so extractions made without one stay valid.
+        sig['color_lut_sha256'] = color_lut.sha256
     if secondary_insv_path:
         sec = Path(secondary_insv_path)
         if sec.is_file():
@@ -228,10 +240,11 @@ def _frame_extraction_signature(insv_path, fps, sharp_window, jpeg_quality, seco
 
 
 def has_cached_frame_extraction(insv_path, output_dir, fps=2.0, sharp_window=5,
-                                jpeg_quality=95, secondary_insv_path=None):
+                                jpeg_quality=95, secondary_insv_path=None, color_lut=None):
     """Return whether the matching extraction manifest and every frame exist."""
     try:
-        signature = _frame_extraction_signature(insv_path, fps, sharp_window, jpeg_quality, secondary_insv_path)
+        signature = _frame_extraction_signature(insv_path, fps, sharp_window, jpeg_quality, secondary_insv_path,
+                                                _color_lut(color_lut))
         images = Path(output_dir) / 'images'
         manifest = images / 'frames.json'
         old = json.loads(manifest.read_text(encoding='utf-8'))
@@ -298,9 +311,10 @@ def video_preview_timeline(insv_path, fps=2.0, secondary_insv_path=None):
 
 def extract_video_preview_frame(insv_path, output_dir, index, fps=2.0,
                                 sharp_window=5, *, decoder='auto', threads=None,
-                                jpeg_quality=95, secondary_insv_path=None):
+                                jpeg_quality=95, secondary_insv_path=None, color_lut=None):
     """Extract and publish just one synchronized lens pair for a timeline slot."""
     import av
+    lut = _color_lut(color_lut)
     insv_path = Path(insv_path)
     if secondary_insv_path:
         insv_path, secondary_insv_path = normalize_dual_insv_pair(insv_path, secondary_insv_path)
@@ -387,7 +401,7 @@ def extract_video_preview_frame(insv_path, output_dir, index, fps=2.0,
                     stage = Path(tmp)
                     for cam in cam_names:
                         (stage / cam).mkdir()
-                    _write_pair(stage, number, pair, jpeg_quality)
+                    _write_pair(stage, number, pair, jpeg_quality, LutRenderer(lut) if lut else None)
                     images = output_dir / 'images'
                     for cam in cam_names:
                         target = images / cam
@@ -403,12 +417,15 @@ def extract_video_preview_frame(insv_path, output_dir, index, fps=2.0,
 
 def extract_video_frames(insv_path, output_dir, fps=2.0, sharp_window=5,
                          progress_cb=None, *, decoder='auto', threads=None,
-                         jpeg_quality=95, secondary_insv_path=None):
+                         jpeg_quality=95, secondary_insv_path=None, color_lut=None):
     """Extract synchronized sharp pairs using GPU decoding with CPU fallback.
 
     Supports both single-file dual-stream INSV (Insta360 X3/X4/X5) and
     dual-file single-stream INSV (Insta360 ONE R / ONE RS 360).
+    ``color_lut`` (a .cube path) is applied to each decoded frame before JPEG encoding,
+    e.g. to turn log footage into Rec.709.
     """
+    lut = _color_lut(color_lut)
     insv_path = Path(insv_path)
     if secondary_insv_path:
         insv_path, secondary_insv_path = normalize_dual_insv_pair(insv_path, secondary_insv_path)
@@ -420,12 +437,16 @@ def extract_video_frames(insv_path, output_dir, fps=2.0, sharp_window=5,
         raise ValueError('Invalid decoder thread count or JPEG quality')
     if decoder not in ('auto', 'cpu', 'cuda', 'd3d11va', 'videotoolbox', 'vaapi'):
         raise ValueError('Unsupported decoder backend')
-    signature = _frame_extraction_signature(insv_path, fps, sharp_window, jpeg_quality, secondary_insv_path)
+    signature = _frame_extraction_signature(insv_path, fps, sharp_window, jpeg_quality, secondary_insv_path, lut)
     images = output_dir / 'images'
     manifest = images / 'frames.json'
-    if has_cached_frame_extraction(insv_path, output_dir, fps, sharp_window, jpeg_quality, secondary_insv_path):
+    if has_cached_frame_extraction(insv_path, output_dir, fps, sharp_window, jpeg_quality, secondary_insv_path,
+                                   lut):
         print('[*] Reusing completed video extraction.')
         return True
+    lut_renderer = LutRenderer(lut) if lut else None
+    if lut:
+        print(f'[*] Colour LUT: {lut.path.name} (sha256 {lut.sha256[:12]}), applied before JPEG encoding')
     output_dir.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
     capture_times = _timelapse_times(insv_path) if insv_path.suffix.lower() == '.insv' else None
@@ -483,7 +504,8 @@ def extract_video_frames(insv_path, output_dir, fps=2.0, sharp_window=5,
                         finish_job()
                     count += 1
                     _, pair, times = candidate
-                    pending.append((encode_pool.submit(_write_pair, stage, count, pair, jpeg_quality), count))
+                    pending.append((encode_pool.submit(_write_pair, stage, count, pair, jpeg_quality, lut_renderer),
+                                    count))
                     for lens in range(lenses):
                         timestamps[f'cam{lens}/frame_{count:06d}.jpg'] = times[lens]
 
@@ -543,6 +565,8 @@ def extract_video_frames(insv_path, output_dir, fps=2.0, sharp_window=5,
                 manifest_dict = dict(signature=signature, timestamps=timestamps,
                                      time_source='insv_timelapse' if capture_times is not None else 'video_pts',
                                      decoder=backend)
+                if lut:
+                    manifest_dict['color_lut'] = lut.manifest()
                 if secondary_insv_path:
                     manifest_dict['secondary_insv'] = str(Path(secondary_insv_path).resolve())
                     manifest_dict['camera_mode'] = 'dual_insv_rig'
@@ -562,9 +586,10 @@ def extract_video_frames(insv_path, output_dir, fps=2.0, sharp_window=5,
 
 
 def extract_insv_frames(insv_path, output_dir, fps=2.0, sharp_window=5,
-                        progress_cb=None, secondary_insv_path=None):
+                        progress_cb=None, secondary_insv_path=None, color_lut=None):
     """Convenience wrapper around extract_video_frames with default decoder settings."""
     return extract_video_frames(insv_path, output_dir, fps=fps, sharp_window=sharp_window,
-                                progress_cb=progress_cb, secondary_insv_path=secondary_insv_path)
+                                progress_cb=progress_cb, secondary_insv_path=secondary_insv_path,
+                                color_lut=color_lut)
 
 extract_insv_frames_pyav = extract_insv_frames

@@ -6,6 +6,20 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
+## [Unreleased]
+
+### 🎨 Log footage
+- **A colour LUT for footage recorded in a log profile** (DJI D-Log M, Insta360 I-Log, ...): `--color-lut <file.cube>`
+  on `workflow`, `extract-insv` and `extract-insv-frame`, and a *Colour LUT* field under the 360 video in the Unified
+  Studio. Without it, log footage colours the cloud and the 3DGS photos flat and grey.
+- The LUT goes on each decoded frame at the source bit depth (FFmpeg `lut3d`, tetrahedral), before the 8-bit JPEG:
+  grading the JPEGs afterwards would stretch a flat 8-bit image and band it. It costs about 0.05 s per 8K lens frame.
+- The frames manifest records the LUT by SHA-256, so frames extracted with another LUT, or without one, are
+  extracted again instead of being reused. A malformed `.cube` (wrong entry count, a 1D LUT) is refused before
+  any decoding.
+
+---
+
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing
