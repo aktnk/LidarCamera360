@@ -154,3 +154,22 @@ def test_insta360_one_rs_catalogue_and_profile():
     assert profile.main.cameras[0].height == 2880
     assert validate_profile(profile) == []
 
+
+
+def test_dji_osmo_360_catalogue_builds_a_raven_rig_with_lenses_facing_sideways():
+    entry = CAMERA_CATALOGUE['dji_osmo_360']
+    assert entry['kind'] == 'dual_fisheye' and entry['sync'] == 'gyro'
+    assert (entry['width'], entry['height'], entry['baseline_cm']) == (3840, 3840, 3.8)
+    intrinsics = camera_intrinsics(entry)
+    assert intrinsics['fx'] == pytest.approx(1061.6) and intrinsics['cx'] == pytest.approx(1920.0)
+
+    # The mount measured on a Raven: centre (0.8, 10.4, 8.1) cm, lenses facing along LiDAR +/-X.
+    profile = build_profile('Raven Osmo 360', camera='dji_osmo_360', scanner_preset='raven',
+                            offset_cm=(0.8, 10.4, 8.1))
+    assert validate_profile(profile) == []
+    assert profile.profile_id == 'raven_osmo_360'
+    cam0, cam1 = (np.asarray(c.T) for c in profile.main.cameras)
+    assert [c.model for c in profile.main.cameras] == ['THIN_PRISM_FISHEYE'] * 2
+    assert np.allclose((cam0[:3, 3] + cam1[:3, 3]) / 2, [0.008, 0.104, 0.081], atol=1e-9)
+    assert np.linalg.norm(cam0[:3, 3] - cam1[:3, 3]) == pytest.approx(0.038)
+    assert np.allclose(cam0[:3, 2], [1, 0, 0], atol=1e-9) and np.allclose(cam1[:3, 2], [-1, 0, 0], atol=1e-9)
