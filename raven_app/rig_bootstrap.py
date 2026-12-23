@@ -61,6 +61,13 @@ CAMERA_CATALOGUE: Dict[str, Dict] = {
                         **_dual_fisheye(2944, 2944 / 3840.0, 3.40, height=2880)},
     'insta360_one_rs_1inch': {'label': 'Insta360 ONE RS 1-inch 360 (dual fisheye .insv)',
                               **_dual_fisheye(3072, 0.8, 3.6)},
+    # The .OSV holds both 3840 x 3840 lenses as two HEVC tracks, like an X4 INSV. Starting lens: the
+    # X4 shape at the Osmo's nominal focal (the clip header's 1061.6 px at 3840). DJI states no lens
+    # baseline; 3.8 cm assumes the X4's baseline-to-body-thickness ratio. Sync is the attitude track.
+    'dji_osmo_360': {'label': 'DJI Osmo 360 (dual fisheye .osv)', 'kind': 'dual_fisheye',
+                     'model': 'THIN_PRISM_FISHEYE', 'width': 3840, 'height': 3840,
+                     'intrinsics': {**_X4_FISHEYE, 'fx': 1061.6, 'fy': 1061.6},
+                     'baseline_cm': 3.8, 'sync': 'gyro'},
     'equirectangular_360': {'label': 'Any 360 camera, stitched equirectangular .mp4', 'kind': 'equirectangular',
                             'model': 'EQUIRECTANGULAR', 'width': 7680, 'height': 3840, 'intrinsics': {},
                             'sync': 'gyro'},

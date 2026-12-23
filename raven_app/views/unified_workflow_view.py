@@ -1071,7 +1071,8 @@ class UnifiedWorkflowView(QWidget):
 
     def _browse_insv(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Insta360 Video (.insv)", "", "Insta360 Video (*.insv *.mp4);;All files (*.*)"
+            self, "Select 360 Video (.insv, .osv)", "",
+            "360 Video (*.insv *.osv *.mp4);;All files (*.*)"
         )
         if path:
             self.insv_input.setText(path)
