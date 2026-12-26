@@ -17,6 +17,7 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   takes its telemetry from the `.OSV` or `.LRF` proxy beside it when the export is untrimmed.
   Checked on two Raven captures: correlation 0.99, the same offset from the `.OSV` and the `.LRF`, and the attitude
   matches the clip's own optical flow at zero lag.
+  Clips of a camera that had been on for more than 71 minutes sync as well: its 32-bit sample counter wraps.
 
 ## [v0.4.0] - 2026-11-23
 

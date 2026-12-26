@@ -190,7 +190,11 @@ def parse_djmd_samples(packets: Iterable) -> Tuple[np.ndarray, np.ndarray]:
         start = _get(block, 1, 0)
         seq = _get(block, 2, 0)
         key = seq if seq is not None else len(blocks)
-        blocks.setdefault(key, (float(start if start is not None else stamp), quats))
+        if start is None:
+            start = stamp
+        else:                               # a 32-bit counter, which wraps 71.6 minutes after the camera was switched on
+            start += round((stamp - start) / 2**32) * 2**32
+        blocks.setdefault(key, (float(start), quats))
         frame_stamps.append(float(stamp))
         if pts is not None:
             frame_pts.append(float(pts))

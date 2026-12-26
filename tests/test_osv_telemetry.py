@@ -44,6 +44,7 @@ def _sample(stamp_us, quats_wxyz, *, block_start_us=None, seq=0, header=True):
     clip = _msg(1, _msg(1, b'dvtm_oq101.proto') + _msg(10, b'Osmo 360')) + _msg(10, _u(1, 1000))
     batch = b''.join(_msg(3, b''.join(_f(k + 1, v) for k, v in enumerate(q))) for q in quats_wxyz)
     start = stamp_us - 478 if block_start_us is None else block_start_us
+    start %= 2**32                                             # the camera writes 32 bits of it
     block = _u(1, start) + _u(2, seq) + batch + _f(4, 7.5)     # Osmo 360 wraps the block in field 1
     frame = _msg(1, _u(2, stamp_us)) + _msg(3, _msg(2, _msg(1, block)))
     return (_msg(1, clip) if header else b'') + _msg(3, frame)
@@ -124,6 +125,15 @@ def test_lrf_keeps_every_other_block_and_stays_on_time():
     assert np.isin(np.round(lrf_t, 6), np.round(osv_t, 6)).all()
     _, rate = angular_rate_norm(lrf_t, lrf_q)
     assert np.degrees(np.median(rate)) == pytest.approx(45.0, rel=0.01)
+
+
+def test_block_counter_wraps_on_a_camera_that_was_on_for_hours():
+    # The frame stamps are 64-bit, the block starts are not. The counter wraps once more during this clip.
+    plain, _ = parse_djmd_samples(_rotating_samples(30.0, 4.0))
+    t, q = parse_djmd_samples(_rotating_samples(30.0, 4.0, t0_us=3 * 2**32 - 2_000_000))
+    np.testing.assert_allclose(t, plain, atol=2e-6)
+    _, rate = angular_rate_norm(t, q)
+    assert np.degrees(np.median(rate)) == pytest.approx(30.0, rel=0.01)
 
 
 def test_imu_period_follows_the_block_starts():
