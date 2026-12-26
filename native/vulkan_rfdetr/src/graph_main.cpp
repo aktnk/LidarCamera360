@@ -127,7 +127,7 @@ private:
   bool stopping_ = false;
   std::thread thread_;
 };
-int main(int argc, char **argv) {
+int run(int argc, char **argv) {
   try {
     std::map<std::string, std::string> opts;
     for (int i = 1; i < argc; ++i) {
@@ -314,4 +314,23 @@ int main(int argc, char **argv) {
     std::cerr << "RF-DETR Vulkan: " << e.what() << '\n';
     return 1;
   }
+}
+
+// The options are read as UTF-8 paths, but a plain main() gets them in the ANSI
+// code page, which breaks any path with characters outside ASCII.
+int wmain(int argc, wchar_t **wide_argv) {
+  std::vector<std::string> args;
+  for (int i = 0; i < argc; ++i) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, wide_argv[i], -1, nullptr,
+                                         0, nullptr, nullptr);
+    std::string value(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide_argv[i], -1, value.data(), size,
+                        nullptr, nullptr);
+    value.pop_back();
+    args.push_back(std::move(value));
+  }
+  std::vector<char *> argv;
+  for (auto &value : args)
+    argv.push_back(value.data());
+  return run(argc, argv.data());
 }

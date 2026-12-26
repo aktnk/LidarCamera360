@@ -6,6 +6,15 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
+## [Unreleased]
+
+### 🧍 Person masks
+- **The Vulkan person masker opens folders with characters outside ASCII** (Japanese, accented names). It read its
+  options in the Windows code page and took them for UTF-8, so it stopped with `No mapping for the Unicode character
+  exists in the target multi-byte code page`. The TensorRT masker was not affected.
+
+---
+
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing
