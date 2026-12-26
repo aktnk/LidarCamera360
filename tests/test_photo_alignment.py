@@ -188,9 +188,9 @@ def test_the_colours_come_from_the_aligned_photos_at_their_poses(tmp_path):
     tree = tmp_path / 'aligned'
     for cam in ('cam0', 'cam1'):
         (tree / cam).mkdir(parents=True)
-        for frame in ('frame_000001.jpg', 'frame_000002.jpg'):
-            # green photos; of the second pose they must not be used: it looks the other way
-            cv2.imwrite(str(tree / cam / frame), np.full((64, 64, 3), (0, 255, 0) if cam == 'cam0' else 0, np.uint8))
+        # the red photo must not be used: its aligned pose looks the other way
+        for frame, bgr in (('frame_000001.jpg', (0, 255, 0)), ('frame_000002.jpg', (0, 0, 255))):
+            cv2.imwrite(str(tree / cam / frame), np.full((64, 64, 3), bgr if cam == 'cam0' else 0, np.uint8))
     away = np.diag([-1.0, 1.0, -1.0])
     lens = ('THIN_PRISM_FISHEYE', 64, 64, [32.0, 32.0, 32.0, 32.0, 0, 0, 0, 0, 0, 0, 0, -999.0])
     photos = pa.AlignedPhotos(tree, None, {'cam0': lens, 'cam1': lens}, {
@@ -200,7 +200,9 @@ def test_the_colours_come_from_the_aligned_photos_at_their_poses(tmp_path):
                                                 time_window=6.0, aligned=photos)
     rgb = _read_ply_rgb(ply).astype(int)
     assert (rgb[:n, 1] > 200).all() and (rgb[:n, [0, 2]] < 50).all()
-    assert not (rgb[n:, 1] > 200).any()
+    assert not (rgb[n:, 0] > 200).any()
+    # The second pass has no photo of its own, so it takes the colour that the first one's photo shows there.
+    assert (rgb[n:, 1] > 200).all()
 
 
 def test_an_aligned_export_is_known_by_its_report(tmp_path):

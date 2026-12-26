@@ -344,28 +344,50 @@ def project_equirectangular(P_v, width, height):
     return u, v, r
 
 
+def _nearest_depths(flat_indices, width, height, occluders):
+    """Nearest occluder (distances, flat indices) in the 3x3 cells around each index."""
+    depth = np.full(width * height, np.inf, dtype=np.float32)
+    np.minimum.at(depth, occluders[1], np.floor(occluders[0] * 1000).astype(np.float32) / 1000)
+    return minimum_filter(depth.reshape(height, width), size=3,
+                          mode='constant', cval=np.inf).ravel()[flat_indices]
+
+
 def visible_depths(distances, flat_indices, width, height):
     """Conservative radial-depth test, including adjacent sparse raster cells."""
-    depth = np.full(width * height, np.inf, dtype=np.float32)
-    np.minimum.at(depth, flat_indices, np.floor(distances * 1000).astype(np.float32) / 1000)
-    nearest = minimum_filter(depth.reshape(height, width), size=3,
-                             mode='constant', cval=np.inf).ravel()[flat_indices]
+    nearest = _nearest_depths(flat_indices, width, height, (distances, flat_indices))
     return distances <= nearest + np.maximum(0.03, 0.01 * nearest)
+
+
+def visible_at_other_time(distances, flat_indices, width, height, occluders):
+    """Points scanned outside a view's time window that it shows, given the points scanned inside it.
+
+    Besides not being hidden, the point needs a surface there at the view's time, or it gets the background's colour.
+    Same rule as for `other_time` in colorize_consensus.comp."""
+    nearest = _nearest_depths(flat_indices, width, height, occluders)
+    tolerance = np.maximum(0.03, 0.01 * nearest)
+    return np.isfinite(nearest) & (distances >= nearest - tolerance) & (
+        (distances <= nearest + tolerance)
+        | visible_on_slope(distances, flat_indices, width, height, occluders))
 
 
 # Observations that only pass `visible_on_slope` rank below every other one (real scores stay above 1e-6).
 FALLBACK_SCORE = 1e-9
 
 
-def visible_on_slope(distances, flat_indices, width, height):
+def visible_on_slope(distances, flat_indices, width, height, occluders=None):
     """Second occlusion test, for points `visible_depths` rejects.
 
     A surface seen at a grazing angle has nearer points of its own in the next cell, and farther ones in the cell
     opposite. At the outline of an object, or behind a fence, the opposite cell is not farther.
-    Same rule as `hidden_by` in colorize_consensus.comp."""
+    Same rule as `hidden_by` in colorize_consensus.comp. ``occluders`` (distances, flat indices) default to the
+    points themselves."""
+    def padded(flat):
+        return (flat // width + 1) * (width + 2) + flat % width + 1
+
+    front_distances, front_indices = occluders or (distances, flat_indices)
     depth = np.full((height + 2) * (width + 2), np.inf, dtype=np.float32)
-    cell = (flat_indices // width + 1) * (width + 2) + flat_indices % width + 1
-    np.minimum.at(depth, cell, np.floor(distances * 1000).astype(np.float32) / 1000)
+    np.minimum.at(depth, padded(front_indices), np.floor(front_distances * 1000).astype(np.float32) / 1000)
+    cell = padded(flat_indices)
 
     def behind(front):
         return distances > front + np.maximum(0.03, 0.01 * front)
@@ -386,6 +408,71 @@ def first_choice_scores(top_scores):
     """Scores with the fallback observations dropped from every point that has a better one."""
     real = top_scores >= 1e-6
     return np.where(real.any(axis=1, keepdims=True), top_scores * real, top_scores / FALLBACK_SCORE)
+
+
+def _project_into(points, R_cw, center, params, width, height):
+    """(point indices, u, v, distances, relative radii) of the points inside one photo's image circle."""
+    P_cam = (R_cw @ (points - center).T).T
+    distances = np.linalg.norm(P_cam, axis=1)
+    equirect = len(params) == 2
+    kept = np.flatnonzero((distances if equirect else P_cam[:, 2]) > 0.15)
+    half_diagonal = 0.5 * np.hypot(width, height)
+    if equirect:
+        u, v, _ = project_equirectangular(P_cam[kept], width, height)
+        r = np.ones_like(u) / half_diagonal
+    else:
+        u, v, _ = project_thin_prism(P_cam[kept], params)
+        r = np.hypot(u - params[2], v - params[3]) / (
+            half_diagonal if params[11] < -997.0 else 1620.0 * min(width, height) / 3840.0)
+    inside = (r < 1) & (u >= 0) & (u < width - 1) & (v >= 0) & (v < height - 1)
+    return kept[inside], u[inside], v[inside], distances[kept][inside], r[inside]
+
+
+def add_other_time_views(points, point_times, time_window, views, top_scores, top_colors, images_dir,
+                         masks_dir=None, photo_views=None, grid=960):
+    """Colour points without any observation from photos outside their time window (CPU counterpart of `other_time`).
+
+    The ground under the operator, for one, is only visible before and after they pass it. Occlusion is still tested
+    against the points scanned around the photo's own time. ``views``: (path, R_cw, centre, params, time), with
+    two params for an equirectangular photo."""
+    from raven_app.photometric import apply_rgb
+
+    def cells(u, v, width, height):
+        return (np.minimum((v * grid / height).astype(int), grid - 1) * grid
+                + np.minimum((u * grid / width).astype(int), grid - 1))
+
+    todo = np.flatnonzero(~np.any(top_scores > 0, axis=1))
+    if not len(todo):
+        return
+    for path, R_cw, center, params, view_time in views:
+        window = window_slice(point_times, view_time, time_window)
+        late = todo[(todo < window.start) | (todo >= window.stop)]
+        image = cv2.imread(str(path))
+        if image is None or not len(late) or window.stop <= window.start:
+            continue
+        height, width = image.shape[:2]
+
+        _, u, v, distances, _ = _project_into(points[window], R_cw, center, params, width, height)
+        occluders = distances, cells(u, v, width, height)
+        kept, u, v, distances, r = _project_into(points[late], R_cw, center, params, width, height)
+        visible = visible_at_other_time(distances, cells(u, v, width, height), grid, grid, occluders)
+        if masks_dir is not None:
+            keep_mask = load_keep_mask(path, images_dir, masks_dir)
+            if keep_mask.shape != (height, width):
+                raise ValueError(f"Person mask dimensions do not match {path}")
+            visible &= keep_samples(keep_mask, u, v)
+        scores = (1.0 - 0.5 * r ** 2) / np.maximum(distances, 0.5) ** 1.5
+        target = late[kept]
+        slot = np.argmin(top_scores[target], axis=1)
+        better = visible & (scores > top_scores[target, slot])
+        if not np.any(better):
+            continue
+        target, slot, u, v = target[better], slot[better], u[better], v[better]
+        rgb = sample_bilinear(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), u, v)
+        if photo_views is not None:
+            rgb = apply_rgb(rgb, u, v, params, photo_views.get(Path(path).relative_to(images_dir).as_posix()))
+        top_scores[target, slot] = scores[better]
+        top_colors[target, slot] = rgb
 
 
 def sample_bilinear(image, u, v):
@@ -1831,6 +1918,7 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
     operator_views = []
     gpu_views = [] if use_vulkan and get_vulkan_bin().is_file() and not is_equirect_cam else None
     gpu_view_times = []
+    timed_views = []  # CPU only, for add_other_time_views
     K_VIEWS = 3
     top_scores = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS), dtype=np.float32)
     top_colors = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS, 3), dtype=np.uint8)
@@ -1871,6 +1959,8 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
             gpu_views.append((img_path, R_cw_lidar, C_lidar, view_params))
             gpu_view_times.append(view_time)
             continue
+        if view_time is not None:
+            timed_views.append((img_path, R_cw_lidar, C_lidar, view_params, view_time))
 
         window = (window_slice(point_times, view_time, time_window)
                   if view_time is not None else slice(0, n_pts))
@@ -1982,6 +2072,8 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
                                            calib_json_path=calib_json_path, include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
+        add_other_time_views(pts_lidar, point_times, time_window, timed_views, top_scores, top_colors, images_dir,
+                             view_masks if masks_dir is not None else None, photo_views)
         top_scores = first_choice_scores(top_scores)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)
 
@@ -2228,6 +2320,7 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
     operator_views = []
     gpu_views = [] if use_vulkan and get_vulkan_bin().is_file() and not is_equirect else None
     gpu_view_times = []
+    timed_views = []  # CPU only, for add_other_time_views
     K_VIEWS = 3
     top_scores = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS), dtype=np.float32)
     top_colors = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS, 3), dtype=np.uint8)
@@ -2343,6 +2436,8 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
             gpu_views.append((img_path, R_cw, p_cam, params))
             gpu_view_times.append(view_time)
             continue
+        if point_times is not None and view_time is not None:
+            timed_views.append((img_path, R_cw, p_cam, (0.0, 0.0) if model == "EQUIRECTANGULAR" else params, view_time))
 
         window = (window_slice(point_times, view_time, time_window)
                   if point_times is not None and view_time is not None else slice(0, n_pts))
@@ -2432,6 +2527,8 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
                                              include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
+        add_other_time_views(pts_lidar, point_times, time_window, timed_views, top_scores, top_colors, images_dir,
+                             view_masks if masks_dir is not None else None, photo_views)
         top_scores = first_choice_scores(top_scores)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)
 

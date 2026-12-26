@@ -13,6 +13,9 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   the same surface, in the next cell of the depth grid, for something in front of it. Points it leaves without a colour
   now get a second test, which accepts them when the surface goes on, farther away, on the opposite side. Points at
   the outline of an object or behind a fence stay grey, and points that had a colour keep it.
+- **The ground under the operator is coloured.** No photo from within the time window shows it, so points still without
+  a colour now use photos from before or after it. Such a photo counts only when the LiDAR also saw a surface at that
+  spot around the photo's time, so that something that moved does not get the background's colour.
 
 ---
 

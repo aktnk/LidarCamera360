@@ -83,6 +83,50 @@ def test_fallback_scores_count_only_alone():
     np.testing.assert_allclose(pipeline.first_choice_scores(top), [[0.2, 0, 0], [0.2, 0.4, 0], [0, 0, 0]], rtol=1e-5)
 
 
+def other_time_scene(tmp_path):
+    """A wall at 10 m with a gap, scanned around the photo; other points scanned a minute later."""
+    image = np.zeros((SIZE, SIZE, 3), np.uint8)
+    image[:] = (40, 140, 210)
+    path = tmp_path / 'photo.png'
+    cv2.imwrite(str(path), image[:, :, ::-1])
+    wall = grid_rays(470, 490, 430, 450) * 10
+    middle = grid_rays(476, 484, 436, 444)
+    empty = grid_rays(600, 608, 436, 444)
+    parts = {'own time': wall, 'same surface': middle * 10.01, 'object that came later': middle * 5,
+             'behind the wall': middle * 12, 'nothing scanned there': empty * 10}
+    times = np.concatenate([np.full(len(p), 0.0 if k == 'own time' else 60.0) for k, p in parts.items()])
+    names = np.concatenate([[k] * len(p) for k, p in parts.items()])
+    return path, np.concatenate(list(parts.values())), times, names
+
+
+def check_other_time(colours, names):
+    grey = (colours == 180).all(1)
+    for name in ('own time', 'same surface'):
+        np.testing.assert_allclose(colours[names == name], np.tile([40, 140, 210], ((names == name).sum(), 1)), atol=1)
+    for name in ('object that came later', 'behind the wall', 'nothing scanned there'):
+        assert grey[names == name].all(), name
+
+
+@pytest.mark.parametrize('photo_views', [None, {}])
+def test_cpu_uses_photos_of_another_time_only_where_the_surface_was(tmp_path, photo_views):
+    path, points, times, names = other_time_scene(tmp_path)
+    scores, colours = np.zeros((len(points), 3), np.float32), np.full((len(points), 3, 3), 180, np.uint8)
+    own = names == 'own time'
+    scores[own, 0], colours[own, 0] = 1.0, (40, 140, 210)
+    pipeline.add_other_time_views(points, times, 6.0, [(path, np.eye(3), np.zeros(3), PARAMS, 0.0)],
+                                  scores, colours, tmp_path, photo_views=photo_views)
+    assert (scores[own] == [1, 0, 0]).all()             # what had a colour is not touched
+    check_other_time(colours[np.arange(len(points)), scores.argmax(1)], names)
+
+
+@pytest.mark.skipif(not vulkan_engine.vulkan_status()['ready'], reason='Native Vulkan colorizer unavailable')
+def test_gpu_uses_photos_of_another_time_only_where_the_surface_was(tmp_path):
+    path, points, times, names = other_time_scene(tmp_path)
+    colours = vulkan_engine.colorize_views(points, [(path, np.eye(3), np.zeros(3), PARAMS)], tmp_path,
+                                           point_times=times, view_times=[0.0], time_window=6.0)
+    check_other_time(colours, names)
+
+
 @pytest.mark.skipif(not vulkan_engine.vulkan_status()['ready'], reason='Native Vulkan colorizer unavailable')
 def test_gpu_colours_the_ground_and_not_the_wall_behind_the_fence(tmp_path):
     image = np.zeros((SIZE, SIZE, 3), np.uint8)

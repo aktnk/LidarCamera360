@@ -96,6 +96,10 @@ vec3 apply_ppisp_homography(vec3 rgb) {
 // uses them for points that have nothing better. Real scores stay above 1e-6 (6 km).
 const float FALLBACK_SCORE = 1e-9;
 
+// Observations from outside the time window rank below both: they colour what no photo of its own time shows,
+// such as the ground under the operator.
+const float OTHER_TIME_SCORE = 1e-18;
+
 // Nearest depth in a cell of the depth grid, or a negative number when the cell is empty.
 float cell_depth(ivec2 cell) {
     if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, zbuf_size))) return -1.0;
@@ -115,8 +119,8 @@ bool hidden_by(float d, float front, float opposite) {
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= num_points) return;
-    // Time gating: a view only sees the scene as it was scanned around its own time.
-    if (time_window > 0.0 && abs(points[idx].scan_time - C_world.w) > time_window) return;
+    // Time gating: the depth grid holds the scene as it was scanned around the view's own time.
+    bool other_time = time_window > 0.0 && abs(points[idx].scan_time - C_world.w) > time_window;
 
     vec3 P_world = vec3(points[idx].x, points[idx].y, points[idx].z);
     vec3 diff = P_world - C_world.xyz;
@@ -190,6 +194,8 @@ void main() {
     if (nearest_depth_fixed == 0xffffffffu) return;
     float nearest_d = float(nearest_depth_fixed) / 1000.0;
     float visibility_tolerance = max(0.03, 0.01 * nearest_d);
+    // A point from another time needs a surface there at the view's time too, or it gets the background's colour.
+    if (other_time && d < nearest_d - visibility_tolerance) return;
     float rank = 1.0;
     if (d > nearest_d + visibility_tolerance) {
         // A surface seen at a grazing angle has nearer points of its own in the next cell, and farther ones in
@@ -204,6 +210,7 @@ void main() {
         }
         rank = FALLBACK_SCORE;
     }
+    if (other_time) rank = OTHER_TIME_SCORE;
 
     // 2. Score calculation: favors closer and center-of-lens rays
     float norm_r = r_px / max_radius;
