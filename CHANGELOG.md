@@ -27,6 +27,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing
+  This also works under trees, where no open sky is in reach, and with white clouds in a blue sky; flat walls as pale
+  as the sky keep their colour.
 - **Solar compass**: the sun seen in the calibrated 360 photos gives the heading from its computed position, offline.
   It is reported as unresolved when the sun is near the zenith or bright directions compete. On the test capture it
   gave 76.5 ± 2.9 degrees, against a confirmed 77.

@@ -316,12 +316,16 @@ def _precompute_pinhole_sky_spec(spec):
     return sw, sh, fx_s, fy_s, cx_s, cy_s, srays
 
 
-def sky_lidar_support(R, C, surface, rays, theta, *, spec=None, valid_mask=None, precomputed_pinhole=None):
+def sky_lidar_support(R, C, surface, rays, theta, *, spec=None, valid_mask=None, precomputed_pinhole=None,
+                      clearance=15, spacing=0.0, minimum=50):
     """Pure-LiDAR geometric sky check at `(sh, sw)` before decoding any image.
 
     Returns ``None`` when no open sky patch exists far from LiDAR returns, or
     ``(hit, up, far, inside, sw, sh, valid_bool)`` for :func:`sky_mask`.
     ``valid_mask`` may be passed either at ``(sh, sw)`` or at full photo resolution.
+    ``clearance`` is the side of the square, in pixels, that must be free of returns around open sky. With the
+    ``spacing`` of the surface points in metres, near ones are drawn large enough to leave no holes between them.
+    ``minimum`` is the least number of such pixels.
     """
     import cv2
     if not len(surface):
@@ -355,10 +359,18 @@ def sky_lidar_support(R, C, surface, rays, theta, *, spec=None, valid_mask=None,
         inside = inside & valid_small
     hit = np.zeros((sh, sw), np.uint8)
     hit[q[ok, 1], q[ok, 0]] = 1
+    if spacing > 0:
+        focal = fx_s if is_pinhole else SKY_SIZE / FISHEYE_FOV
+        width = np.ceil(2 * spacing * focal / np.maximum(np.linalg.norm(Xc[ok], axis=1), 0.3)).astype(int) | 1
+        columns, rows = q[ok].T
+        for size in np.unique(width[width > 1]):
+            part = np.zeros((sh, sw), np.uint8)
+            part[rows[width == size], columns[width == size]] = 1
+            hit |= cv2.dilate(part, np.ones((int(size), int(size)), np.uint8))
     hit = cv2.morphologyEx(hit, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     up = (srays[:, 0] * R[0, 2] + srays[:, 1] * R[1, 2] + srays[:, 2] * R[2, 2]).reshape(sh, sw)
-    far = inside & (up > 0.25) & (cv2.dilate(hit, np.ones((15, 15), np.uint8)) == 0)
-    if not ok.any() or far.sum() < 50:
+    far = inside & (up > 0.25) & (cv2.dilate(hit, np.ones((clearance, clearance), np.uint8)) == 0)
+    if not ok.any() or far.sum() < minimum:
         return None
     return hit, up, far, inside, sw, sh, valid_bool
 

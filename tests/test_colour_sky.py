@@ -5,7 +5,15 @@ import pytest
 
 from raven_app import openmvs_dense as od
 from raven_app import vulkan_engine
-from raven_app.colour_sky import LEAVES, SKY, SkyMarker, find_leaves, mark_sky, reach_px
+from raven_app.colour_sky import (
+    LEAVES,
+    SKY,
+    SkyMarker,
+    _sky_behind,
+    find_leaves_and_walls,
+    mark_sky,
+    reach_px,
+)
 from scripts import pipeline_auto_calibrator_and_colorizer as pipeline
 
 SIZE = 1200
@@ -116,9 +124,42 @@ def test_foliage_is_told_from_walls_and_wires():
     a, b = (v.ravel() for v in np.meshgrid(np.arange(-5, 5, 0.12), np.arange(0, 5, 0.12)))
     wall = np.column_stack([a, np.full(a.size, 5.0), b]) + rng.normal(0, 0.02, (a.size, 3))
     wire = np.column_stack([np.arange(-20, 20, 0.12), np.full(334, -5.0), np.full(334, 6.0)])[:333]
-    leaves = find_leaves(np.vstack([tree, wall, wire]))
+    leaves, walls = find_leaves_and_walls(np.vstack([tree, wall, wire]))
     assert leaves[:1500].mean() > 0.95 and not leaves[1500:].any()
-    assert not find_leaves(tree[:10]).any()
+    assert walls[1500:1500 + a.size].mean() > 0.95 and not walls[:1500].any() and not walls[-300:].any()
+    assert not find_leaves_and_walls(tree[:10]).any()
+
+
+def test_clouds_in_a_blue_sky_are_sky():
+    photo = np.full((400, 400, 3), (240, 170, 110), np.uint8)
+    photo[100:200, 100:300] = 245                                # a cloud
+    photo[300:] = (40, 60, 70)
+    seed = np.zeros((400, 400), bool)
+    seed[:280] = True
+    marked = mark_sky(photo, seed)
+    assert (marked[110:190, 110:290] == SKY).all() and (marked[20:80] == SKY).all() and not marked[320:].any()
+
+
+def test_a_wall_as_pale_as_the_sky_is_kept():
+    photo = np.full((400, 400, 3), SKY_BGR, np.uint8)
+    seed = np.zeros((400, 400), bool)
+    seed[:200] = True
+    walls = np.zeros((400, 400), bool)
+    walls[240:] = True
+    assert (mark_sky(photo, seed)[210:270] == SKY).any()
+    assert not mark_sky(photo, seed, walls=walls)[240:].any()
+
+
+def test_sky_is_found_between_the_branches_of_a_tree():
+    photo = np.full((100, 100, 3), (30, 60, 90), np.uint8)
+    photo[20:30, 20:30] = (240, 170, 110)                        # blue sky
+    photo[20:30, 60:70] = (235, 232, 230)                        # a cloud
+    photo[60:70, 20:30] = (120, 200, 230)                        # a sunlit yellow leaf
+    everywhere, nothing = np.ones((100, 100), bool), np.zeros((100, 100), bool)
+    in_tree = _sky_behind(photo, everywhere, everywhere, nothing)
+    assert in_tree[20:30, 20:30].all() and in_tree[20:30, 60:70].all() and in_tree.sum() == 200
+    at_pole = _sky_behind(photo, nothing, everywhere, nothing)   # something grey there may be the pole
+    assert at_pole[20:30, 20:30].all() and at_pole.sum() == 100
 
 
 def test_cpu_colours_smeared_points_like_the_wall(street):
