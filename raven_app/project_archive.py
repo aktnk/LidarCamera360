@@ -362,6 +362,27 @@ def materialize_project_deliverables(
                 colmap_files.append(f"colmap_3dgs/{rep_name}")
                 break
 
+        # LiDAR maps and balanced seed (raven_app.gs_dataset), when this dataset has them.
+        from raven_app.gs_dataset import REPORT_FILE, load_report
+        gs_report, old_report = load_report(colmap_src), load_report(colmap_dest)
+        for maps_dir in ("depths", "normals"):
+            if old_report.get("maps") and not gs_report.get("maps"):
+                shutil.rmtree(colmap_dest / maps_dir, ignore_errors=True)   # of poses that are gone
+            elif gs_report.get("maps"):
+                for rel in _sync_tree(colmap_src / maps_dir, colmap_dest / maps_dir, allow_hardlink=True, exts={".png"}):
+                    colmap_files.append(f"colmap_3dgs/{maps_dir}/{rel}")
+        lidar_only = "sparse/0/points3D_lidar_only.ply"
+        if gs_report.get("seed"):
+            if (colmap_src / lidar_only).is_file() and _sync_file(
+                    colmap_src / lidar_only, colmap_dest / lidar_only, allow_hardlink=True):
+                colmap_files.append(f"colmap_3dgs/{lidar_only}")
+        elif old_report.get("seed"):
+            (colmap_dest / lidar_only).unlink(missing_ok=True)   # the full cloud is the seed again
+        if not gs_report:
+            (colmap_dest / REPORT_FILE).unlink(missing_ok=True)
+        elif _sync_file(colmap_src / REPORT_FILE, colmap_dest / REPORT_FILE):
+            colmap_files.append(f"colmap_3dgs/{REPORT_FILE}")
+
         if densify == "roma" and (colmap_src / "densify").is_dir():
             for rel in _sync_tree(colmap_src / "densify", colmap_dest / "densify"):
                 colmap_files.append(f"colmap_3dgs/densify/{rel}")

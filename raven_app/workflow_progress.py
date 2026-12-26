@@ -481,6 +481,8 @@ def plan_workflow_stages(
     export_ply: bool = True,
     export_pcd: bool = False,
     export_colmap: bool = True,
+    lidar_maps: bool = False,
+    seed_mode: str = 'full',
     process_gps: bool = False,
     method: str = 'sfm',
     recalibrate: bool = True,
@@ -661,6 +663,14 @@ def plan_workflow_stages(
             reason='Cached 3DGS dataset' if colmap_cached else '',
             est=base_estimates[6], legacy_index=6,
         )
+        if lidar_maps or seed_mode != 'full':
+            # Measured on a 51M-point cloud: 2.2 s per photo for the maps, 5.6 min for the seed.
+            add_stage(
+                'gs_dataset', 'LiDAR maps & seed for 3DGS',
+                cached=False, reason='',
+                est=(2.2 * img_count if lidar_maps else 0.0) + (330.0 if seed_mode != 'full' else 0.0),
+                legacy_index=6,
+            )
 
     # 9. Dense photogrammetry (OpenMVS or RoMa)
     if densify == 'openmvs':

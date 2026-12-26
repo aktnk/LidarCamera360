@@ -14,26 +14,25 @@ with the app's Python (`build\portable-env\Scripts\python.exe`).
    `lidarcamera360.py --headless mask-persons --dataset <run_dir> --mask-config <json>`.
    The fixed part of the mask (fisheye border, scanner body, anything else on the
    rig) comes from the mask settings; `examples/osmo360/mask_settings.json` is the
-   one used for the Osmo 360. The RF-DETR executor cannot open paths with non-ASCII
+   one used for the Osmo 360. Older builds of the RF-DETR executor cannot open paths with non-ASCII
    characters: make the masks with the run folder at an ASCII path.
 2. **Workflow and export**: `run_workflow.py <bag> <video> <run_dir> --calib <json> --dt <s> --export <dir>`.
    This runs SfM (`method='all'`), photo alignment and loop closure.
-3. **Depth and normal maps**: `lidar_maps.py <export> --work <cache_dir>` writes
-   `depths/` and `normals/` into the export, in Spirula's format (16-bit PNG
-   millimetres along the ray; normals as RGB = 127.5 + 127.5 n in the camera's
-   OpenCV frame). Each worker maps the whole cloud: 8 workers fit in 64 GB for a
-   36M-point cloud.
-4. **Seed**: `make_seeds.py <export> --out <dir> --target 2.5e6` writes
-   `seed_adaptive.ply` (voxels split where the surface bends or the colour changes)
-   and `seed_uniform.ply`. Then
-   `hybrid_seed.py <export> <run_dir>/sparse/0 <dir>/seed_adaptive.ply <dir>/seed_hybrid.ply`
-   drops the uncoloured (180 grey) points and adds the SfM points where the LiDAR
-   has nothing.
-5. **Train**, for example with Spirula:
+   It also adds the LiDAR depth and normal maps and the balanced seed (`--lidar-maps --seed-mode balanced` of
+   the app's `workflow` command).
+3. **An export you already have**:
+   `lidarcamera360.py --headless prepare-3dgs --colmap <export> --sfm <run_dir>/sparse/0 --lidar-maps --seed-mode balanced`.
+   - `depths/` and `normals/` are in Spirula's format (16-bit PNG millimetres along the ray; normals as
+     RGB = 127.5 + 127.5 n in the camera's OpenCV frame).
+   - `sparse/0/points3D.*` becomes the balanced seed: voxels split where the surface bends or the colour changes,
+     no uncoloured (180 grey) points, and SfM points where the LiDAR has nothing. The full cloud stays as
+     `points3D_lidar_only.*`, and `--seed-mode full` puts it back.
+
+   `lidar_maps.py --only N` and `make_seeds.py` write the same things elsewhere, to look at them first.
+4. **Train**, for example with Spirula (the export's `README_3DGS_DATASET.txt` has the command for its own seed):
 
    ```
-   spirula train 3dgs --data <export> --seed-pointcloud <dir>/seed_hybrid.ply \
-     --cap-max 5000000 --num-iterations 45000 \
+   spirula train 3dgs --data <export> --cap-max 5000000 --num-iterations 45000 \
      --load-depths 1 --depth-supervision-weight 0.05 --input-depth-is-ray-depth 1 \
      --load-normals 1 --normal-supervision-weight 0.01 \
      --disable-viewer 1 --keep-viewer-alive 0

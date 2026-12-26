@@ -101,6 +101,24 @@ def add_mask_options(p):
                         f'(default: {DEFAULT_OPERATOR_RADIUS_M:g} with person masks, off without; 0 disables)')
 
 
+def seed_points(value):
+    from raven_app.gs_dataset import validate_seed_points
+    try:
+        return validate_seed_points(value)
+    except (ValueError, OverflowError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def add_gs_dataset_options(p):
+    p.add_argument('--lidar-maps', action='store_true',
+                   help='Add LiDAR depth and normal maps of every fisheye photo to the 3DGS dataset (depths/, normals/)')
+    p.add_argument('--seed-mode', choices=('full', 'balanced'), default='full',
+                   help='3DGS seed: the full LiDAR cloud, or a balanced one (thinned, without uncoloured points, with '
+                        'SfM points where the LiDAR has nothing) that leaves the trainer room to grow (default: full)')
+    p.add_argument('--seed-points', type=seed_points, default=2_500_000,
+                   help='Most LiDAR points in the balanced seed (default: 2500000)')
+
+
 def add_photometric_options(p):
     p.add_argument('--photometric', choices=('off', 'loglinear', 'ppisp-bilateral'), default='off',
                    help='Photometric correction mode (default: off)')
@@ -401,6 +419,7 @@ def parse(argv=None):
     from raven_app.seed_export import validate_seed_percent
     wf.add_argument('--seed-percent', type=validate_seed_percent, default=100.0,
                     help='Percentage of LiDAR points exported as the 3DGS seed (default: 100)')
+    add_gs_dataset_options(wf)
     wf.add_argument('--process-gps', action='store_true', help='Extract GPS metadata automatically; does not infer cloud placement')
     wf.add_argument('--gps-formats', nargs='+', choices=('geojson', 'gpx', 'csv'),
                     default=('geojson', 'gpx', 'csv'), help='Selected GPS deliverables')
@@ -453,6 +472,7 @@ def parse(argv=None):
                      help='Compress exported/built GLB mesh with Draco geometry and WebP textures')
     exp.add_argument('--lichtfeld-max-points', type=int, default=2_000_000,
                      help='Maximum LiDAR seed surfels for lichtfeld export (0 = unlimited, default: 2000000)')
+    add_gs_dataset_options(exp)
     exp.add_argument('--mcap-bag', type=Path, default=None,
                      help='Override input .bag path for lichtfeld_mcap export')
     exp.add_argument('--mcap-fps', type=float, default=None,
@@ -537,6 +557,14 @@ def parse(argv=None):
     photo.add_argument('--output', type=Path, default=None, help='Default: <colmap>/<program>')
     photo.add_argument('--open', action='store_true', help='Open the result in the installed program')
 
+    prep = sub.add_parser('prepare-3dgs',
+                          help='Add LiDAR depth/normal maps and a balanced seed to an existing COLMAP/3DGS dataset')
+    prep.add_argument('--colmap', type=Path, required=True, help='The colmap_3dgs folder of a run')
+    prep.add_argument('--sfm', type=Path, default=None,
+                      help='SfM model (sparse/0 of the run) whose points fill the balanced seed where the LiDAR has '
+                           'nothing (default: the one of the run that holds the dataset)')
+    prep.add_argument('--force', action='store_true', help='Make them again even when they are up to date')
+    add_gs_dataset_options(prep)
     lfs = sub.add_parser('lichtfeld-export',
                          help='Export a COLMAP dataset tailored for LichtFeld Studio (--profile lidar)')
     lfs.add_argument('--colmap', type=Path, required=True, help='The colmap_3dgs folder of a run')
@@ -805,6 +833,8 @@ def run(a):
         return 0
     if a.command=='export':
         from raven_app.project import cleanup_workspace, export_from_project
+        if (a.lidar_maps or a.seed_mode != 'full') and 'colmap' not in a.formats:
+            raise SystemExit('--lidar-maps and --seed-mode belong to the colmap format: add it to --formats')
         include_images = None
         if getattr(a, 'camera_selection', None) is not None:
             from raven_app.camera_selector import load_camera_selection
@@ -819,6 +849,9 @@ def run(a):
             mesh_format=a.mesh_format,
             optimize_glb=bool(a.optimize_glb),
             lichtfeld_max_points=int(a.lichtfeld_max_points),
+            lidar_maps=a.lidar_maps,
+            seed_mode=a.seed_mode,
+            seed_points=a.seed_points,
             mcap_bag=a.mcap_bag.resolve() if getattr(a, 'mcap_bag', None) else None,
             mcap_fps=getattr(a, 'mcap_fps', None),
             mcap_rotate_180=str(getattr(a, 'mcap_rotate_180', 'auto')),
@@ -1203,6 +1236,9 @@ def run(a):
             export_colmap=a.export_colmap,
             colmap_export_dir=a.colmap_export_dir,
             seed_percent=a.seed_percent,
+            lidar_maps=a.lidar_maps,
+            seed_mode=a.seed_mode,
+            seed_points=a.seed_points,
             process_gps=a.process_gps,
             gps_formats=a.gps_formats,
             geo_formats=a.geo_formats,
@@ -1285,6 +1321,14 @@ def run(a):
         folder = export_for(a.program, a.colmap.resolve(), out_dir=a.output)
         if a.open:
             open_in(a.program, folder, str(load_config().get(f'{a.program}_path', '') or ''))
+        return 0
+    if a.command == 'prepare-3dgs':
+        from raven_app.gs_dataset import find_sfm_sparse, prepare_3dgs_dataset
+        colmap = a.colmap.resolve()
+        report = prepare_3dgs_dataset(
+            colmap, sfm_sparse=a.sfm.resolve() if a.sfm else find_sfm_sparse(colmap.parent),
+            lidar_maps=a.lidar_maps, seed_mode=a.seed_mode, seed_points=a.seed_points, force=a.force)
+        print(json.dumps(report, indent=2))
         return 0
     if a.command == 'lichtfeld-export':
         from raven_app.lichtfeld_export import export_lichtfeld

@@ -3420,6 +3420,38 @@ def _run_openmvs_deliverables(
         return {'status': 'failed', 'reason': str(exc)}
 
 
+def _run_gs_dataset_stage(output_dir, colmap_dir, *, lidar_maps=False, seed_mode='full',
+                          seed_points=2_500_000, rebuild=()):
+    """LiDAR maps and balanced seed of the 3DGS dataset. Returns a report, or None when there is nothing to do.
+
+    Also called with neither, so that a reused dataset gets its full LiDAR seed back."""
+    from raven_app.gs_dataset import find_sfm_sparse, load_report, prepare_3dgs_dataset
+    from raven_app.workflow_progress import (
+        emit_step_done,
+        emit_step_failed,
+        emit_step_progress,
+        emit_step_start,
+    )
+
+    wanted = bool(lidar_maps) or seed_mode != 'full'
+    if not wanted and not load_report(colmap_dir).get('seed'):
+        return None
+    if wanted:
+        emit_step_start('gs_dataset', 'LiDAR maps & seed for 3DGS')
+    try:
+        report = prepare_3dgs_dataset(
+            colmap_dir, sfm_sparse=find_sfm_sparse(output_dir), lidar_maps=lidar_maps, seed_mode=seed_mode,
+            seed_points=seed_points, force='colmap' in rebuild,
+            progress=lambda fraction, detail: emit_step_progress('gs_dataset', fraction, detail))
+    except Exception as exc:
+        print(f"[!] LiDAR maps & seed for 3DGS failed ({exc}); the 3DGS dataset can still be trained without them.")
+        emit_step_failed('gs_dataset', str(exc))
+        return {'status': 'failed', 'reason': str(exc)}
+    if wanted:
+        emit_step_done('gs_dataset', '3DGS dataset ready')
+    return {'status': 'completed', **report}
+
+
 def _run_incremental_project_deliverables(
     output_dir: Path,
     *,
@@ -3430,6 +3462,9 @@ def _run_incremental_project_deliverables(
     export_pcd: bool = False,
     export_colmap: bool = True,
     colmap_export_dir: Optional[Path] = None,
+    lidar_maps: bool = False,
+    seed_mode: str = 'full',
+    seed_points: int = 2_500_000,
     process_gps: bool = False,
     gps_formats=('geojson', 'gpx', 'csv'),
     geo_formats=('laz', 'geojson'),
@@ -3476,6 +3511,8 @@ def _run_incremental_project_deliverables(
         export_ply=export_ply,
         export_pcd=export_pcd,
         export_colmap=export_colmap,
+        lidar_maps=lidar_maps,
+        seed_mode=seed_mode,
         process_gps=process_gps,
         densify=densify,
         dense_quality=dense_quality,
@@ -3561,6 +3598,10 @@ def _run_incremental_project_deliverables(
             emit_step_done('colmap_3dgs', '3DGS dataset ready')
 
     run_record: dict = {'run_id': str(time.time_ns()), 'mode': 'incremental_project'}
+    if need_colmap:
+        run_record['gs_dataset'] = _run_gs_dataset_stage(
+            output_dir, colmap_dir, lidar_maps=lidar_maps, seed_mode=seed_mode, seed_points=seed_points,
+            rebuild=rebuild)
     if densify == 'roma':
         emit_step_start('dense_roma', 'Dense matching (RoMa v2)')
         from raven_app.config import get_spirula_bin
@@ -3667,6 +3708,9 @@ def execute_unified_workflow(
     export_pcd: bool = False,
     export_colmap: bool = True,
     seed_percent: float = 100.0,
+    lidar_maps: bool = False,
+    seed_mode: str = 'full',
+    seed_points: int = 2_500_000,
     process_gps: bool = False,
     gps_formats=('geojson', 'gpx', 'csv'),
     geo_formats=('laz', 'geojson'),
@@ -3736,6 +3780,10 @@ def execute_unified_workflow(
         secondary_insv_path = None
     from raven_app.seed_export import validate_seed_percent
     seed_percent = validate_seed_percent(seed_percent)
+    from raven_app.gs_dataset import validate_seed_mode, validate_seed_points
+    seed_mode, seed_points = validate_seed_mode(seed_mode), validate_seed_points(seed_points)
+    if seed_mode == 'balanced' and densify == 'roma':
+        raise ValueError('A balanced seed and RoMa densification both replace the 3DGS seed; choose one')
     if operator_radius > 0 and not (mask_persons or masks_dir is not None):
         raise ValueError('Operator removal requires person masks; a trajectory radius alone can erase fixed objects')
     if rig_refine not in RIG_REFINE_MODES:
@@ -3797,6 +3845,9 @@ def execute_unified_workflow(
                 export_pcd=export_pcd,
                 export_colmap=export_colmap,
                 colmap_export_dir=colmap_export_dir,
+                lidar_maps=lidar_maps,
+                seed_mode=seed_mode,
+                seed_points=seed_points,
                 process_gps=process_gps,
                 gps_formats=gps_formats,
                 geo_formats=geo_formats,
@@ -3924,7 +3975,8 @@ def execute_unified_workflow(
             use_vulkan=bool(use_vulkan),
             deliverables={'ply': bool(export_ply), 'pcd': bool(export_pcd),
                           'colmap_3dgs': bool(export_colmap)},
-            seed_percent=float(seed_percent), process_gps=bool(process_gps),
+            seed_percent=float(seed_percent), lidar_maps=bool(lidar_maps), seed_mode=seed_mode,
+            seed_points=int(seed_points), process_gps=bool(process_gps),
             gps_formats=list(gps_formats), geo_formats=list(geo_formats),
             masks={'generate_person_masks': bool(mask_persons),
                    'directory': _workflow_path_snapshot(masks_dir),
@@ -3982,6 +4034,8 @@ def execute_unified_workflow(
         export_ply=bool(export_ply),
         export_pcd=bool(export_pcd),
         export_colmap=bool(export_colmap),
+        lidar_maps=bool(lidar_maps),
+        seed_mode=seed_mode,
         process_gps=bool(process_gps),
         method=method,
         recalibrate=bool(recalibrate),
@@ -5305,6 +5359,10 @@ def execute_unified_workflow(
                 record_stage(output_dir, 'colmap_3dgs', colmap_sig, meta={'seed_percent': float(seed_percent)})
             emit_step_done('colmap_3dgs', '3DGS dataset ready')
 
+        # Before the densification: that one starts from the full LiDAR seed.
+        run_record['gs_dataset'] = _run_gs_dataset_stage(
+            output_dir, colmap_dir, lidar_maps=lidar_maps, seed_mode=seed_mode, seed_points=seed_points,
+            rebuild=rebuild)
         if densify == 'roma':
             emit_step_start('dense_roma', 'Dense matching (RoMa v2)')
             from raven_app.config import get_spirula_bin

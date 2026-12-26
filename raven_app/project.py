@@ -575,7 +575,11 @@ def write_project(project_dir, *, dt_sync: float = 0.0, scanner: str = '', rig_p
             assets['images'] = _rel(root, root / 'images')
         if (root / 'masks').is_dir() and 'masks' not in assets:
             assets['masks'] = _rel(root, root / 'masks')
-    if (colmap / 'points3D.ply').is_file():
+    # The full LiDAR cloud where a balanced or densified seed replaced points3D: exports are rebuilt from it.
+    lidar_only = colmap / 'sparse' / '0' / 'points3D_lidar_only.ply'
+    if lidar_only.is_file():
+        assets['gaussian_seed'] = _rel(root, lidar_only)
+    elif (colmap / 'points3D.ply').is_file():
         assets['gaussian_seed'] = _rel(root, colmap / 'points3D.ply')
     dense_dir = colmap / 'dense_openmvs'
     if (dense_dir / 'dense_fused.ply').is_file():
@@ -849,6 +853,9 @@ def export_from_project(
     keep_dense_work: bool = False,
     sync_archive: bool = True,
     lichtfeld_max_points: int = 2_000_000,
+    lidar_maps: bool = False,
+    seed_mode: str = 'full',
+    seed_points: int = 2_500_000,
     mcap_bag: str | Path | None = None,
     mcap_fps: float | None = None,
     mcap_rotate_180: str = 'auto',
@@ -1129,6 +1136,10 @@ def export_from_project(
             export_colmap_3dgs(root, calib, dt_sync=dt_sync, masks_dir=masks_dir,
                                third_camera=third_cfgs, export_path=out_colmap,
                                include_images=include_images)
+        if lidar_maps or seed_mode != 'full':
+            from raven_app.gs_dataset import find_sfm_sparse, prepare_3dgs_dataset
+            prepare_3dgs_dataset(out_colmap, sfm_sparse=find_sfm_sparse(root), lidar_maps=lidar_maps,
+                                 seed_mode=seed_mode, seed_points=seed_points, log=log)
         made['colmap'] = [str(out_colmap)]
         log(f'[+] COLMAP 3DGS dataset exported to {out_colmap}')
     for prog in ('realityscan', 'metashape', 'lichtfeld'):
@@ -1427,5 +1438,11 @@ def load_workspace_state(project_dir: Path | str) -> dict:
         state['export_colmap'] = bool(deliv['colmap_3dgs'])
     if settings_cfg.get('seed_percent') is not None:
         state['seed_percent'] = int(round(float(settings_cfg['seed_percent'])))
+    if 'lidar_maps' in settings_cfg:
+        state['lidar_maps'] = bool(settings_cfg['lidar_maps'])
+    if settings_cfg.get('seed_mode') in ('full', 'balanced'):
+        state['seed_mode'] = settings_cfg['seed_mode']
+    if settings_cfg.get('seed_points') is not None:
+        state['seed_points'] = int(settings_cfg['seed_points'])
 
     return state

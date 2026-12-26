@@ -44,6 +44,38 @@ DENSE_QUALITY_CHOICES = (
     ("Full (3328 px)", "full"),
 )
 
+# (label, (seed mode, most LiDAR points))
+SEED_MODE_CHOICES = (
+    ("Full LiDAR cloud", ("full", 2_500_000)),
+    ("Balanced, 1.5 M points", ("balanced", 1_500_000)),
+    ("Balanced, 2.5 M points (recommended for training)", ("balanced", 2_500_000)),
+    ("Balanced, 4 M points", ("balanced", 4_000_000)),
+)
+SEED_MODE_TIP = (
+    "Balanced thins the LiDAR cloud, drops its uncoloured points and adds SfM points where the LiDAR has nothing, "
+    "which leaves the trainer room to add detail. The full cloud stays in the dataset."
+)
+LIDAR_MAPS_TIP = (
+    "Writes a LiDAR depth map and a normal map for every fisheye photo, which Spirula Studio can train with. "
+    "Takes a few seconds per photo for a large cloud."
+)
+
+
+def _fill_seed_modes(combo):
+    for label, value in SEED_MODE_CHOICES:
+        combo.addItem(tr(label), userData=value)
+    combo.setCurrentIndex(0)
+
+
+def _select_seed_mode(combo, mode, points):
+    """Select the choice of a saved state; a balanced seed takes the choice nearest to its size."""
+    index = 0
+    if mode == "balanced":
+        points = int(points or 2_500_000)
+        index = min((i for i, (_, (m, _)) in enumerate(SEED_MODE_CHOICES) if m == mode),
+                    key=lambda i: abs(SEED_MODE_CHOICES[i][1][1] - points))
+    combo.setCurrentIndex(index)
+
 
 class UnifiedWorkflowView(QWidget):
     """WinUI Fluent view providing single-screen end-to-end processing.
@@ -758,6 +790,18 @@ class UnifiedWorkflowView(QWidget):
         seed_layout.addWidget(self.seed_percent_spin, 0, 2)
         output_layout.addLayout(seed_layout)
 
+        self.seed_mode_label = BodyLabel(tr("3DGS seed:"))
+        self.seed_mode_combo = ComboBox()
+        self.chk_lidar_maps = CheckBox(tr("LiDAR depth and normal maps"))
+        _fill_seed_modes(self.seed_mode_combo)
+        self._set_gs_dataset_tooltips()
+        gs_layout = QHBoxLayout()
+        gs_layout.addWidget(self.seed_mode_label)
+        gs_layout.addWidget(self.seed_mode_combo)
+        gs_layout.addWidget(self.chk_lidar_maps)
+        gs_layout.addStretch()
+        output_layout.addLayout(gs_layout)
+
         self.seed_point_count_label = CaptionLabel("")
         self.seed_point_count_label.setWordWrap(True)
         output_layout.addWidget(self.seed_point_count_label)
@@ -1095,6 +1139,9 @@ class UnifiedWorkflowView(QWidget):
             "dense_mesh": bool(self.chk_dense_mesh.isChecked()),
             "dense_mesh_opt": bool(self.chk_dense_mesh_opt.isChecked()),
             "seed_percent": int(self.seed_percent_spin.value()),
+            "seed_mode": self._seed_mode()[0],
+            "seed_points": self._seed_mode()[1],
+            "lidar_maps": bool(self.chk_lidar_maps.isChecked()),
         }
 
     def apply_workspace_state(
@@ -1196,6 +1243,8 @@ class UnifiedWorkflowView(QWidget):
         self.chk_dense_mesh.setChecked(bool(state.get("dense_mesh", True)))
         self.chk_dense_mesh_opt.setChecked(bool(state.get("dense_mesh_opt", True)))
         self.seed_percent_spin.setValue(int(state.get("seed_percent", 100)))
+        self.chk_lidar_maps.setChecked(bool(state.get("lidar_maps", False)))
+        _select_seed_mode(self.seed_mode_combo, state.get("seed_mode", "full"), state.get("seed_points"))
 
         self._update_coverage_controls()
         self._update_photometric_controls()
@@ -1238,19 +1287,25 @@ class UnifiedWorkflowView(QWidget):
         for ctrl in (
             self.chk_ply, self.chk_pcd, self.chk_colmap, self.chk_dense,
             self.chk_dense_mesh, self.chk_dense_mesh_opt, self.mask_persons_chk,
-            self.remove_dynamic_chk, self.recalibrate_chk, self.process_gps_chk,
+            self.remove_dynamic_chk, self.recalibrate_chk, self.process_gps_chk, self.chk_lidar_maps,
         ):
             ctrl.stateChanged.connect(self._refresh_execution_plan_preview)
         self.method_combo.currentIndexChanged.connect(self._refresh_execution_plan_preview)
         self.dense_quality_combo.currentIndexChanged.connect(self._refresh_execution_plan_preview)
+        self.seed_mode_combo.currentIndexChanged.connect(self._toggle_seed_export_controls)
+        self.seed_mode_combo.currentIndexChanged.connect(self._refresh_execution_plan_preview)
         self._toggle_seed_export_controls()
         self._refresh_seed_point_estimate()
 
     def _toggle_seed_export_controls(self, state=None):
         colmap_enabled = self.chk_colmap.isChecked()
-        self.seed_percent_label.setEnabled(colmap_enabled)
-        self.seed_percent_slider.setEnabled(colmap_enabled)
-        self.seed_percent_spin.setEnabled(colmap_enabled)
+        for widget in (self.seed_mode_label, self.seed_mode_combo, self.chk_lidar_maps):
+            widget.setEnabled(colmap_enabled)
+        # The balanced seed is thinned from the whole cloud.
+        percent_enabled = colmap_enabled and self._seed_mode()[0] == 'full'
+        self.seed_percent_label.setEnabled(percent_enabled)
+        self.seed_percent_slider.setEnabled(percent_enabled)
+        self.seed_percent_spin.setEnabled(percent_enabled)
         openmvs = get_openmvs_bin()
         found = openmvs.is_file()
         can_mesh = has_programs(openmvs) if found else False
@@ -1273,6 +1328,13 @@ class UnifiedWorkflowView(QWidget):
             if found else tr("OpenMVS (fisheye build) was not found. Set its folder in Settings > Deliverables."))
         self._update_seed_point_estimate()
 
+    def _seed_mode(self) -> tuple[str, int]:
+        return self.seed_mode_combo.currentData() or SEED_MODE_CHOICES[0][1]
+
+    def _set_gs_dataset_tooltips(self):
+        self.seed_mode_combo.setToolTip(tr(SEED_MODE_TIP))
+        self.chk_lidar_maps.setToolTip(tr(LIDAR_MAPS_TIP))
+
     def _refresh_seed_point_estimate(self, text=None):
         ws = self.active_workspace_dir()
         output = str(ws) if ws is not None else ""
@@ -1284,6 +1346,12 @@ class UnifiedWorkflowView(QWidget):
     def _update_seed_point_estimate(self, value=None):
         if not self.chk_colmap.isChecked():
             self.seed_point_count_label.setText(tr("3DGS seed export is disabled."))
+            return
+        mode, points = self._seed_mode()
+        if mode == 'balanced':
+            self.seed_point_count_label.setText(
+                tr("Balanced 3DGS seed: up to {count:,} LiDAR points, plus SfM points where the LiDAR has nothing.")
+                .format(count=points))
             return
 
         percent = self.seed_percent_spin.value()
@@ -1764,6 +1832,21 @@ class UnifiedWorkflowView(QWidget):
         build_opts_box.setVisible(False)
         box.addWidget(build_opts_box)
 
+        colmap_opts_box = QWidget(dialog)
+        colmap_opts_row = _H(colmap_opts_box)
+        colmap_opts_row.setContentsMargins(4, 4, 4, 2)
+        gs_seed_combo = ComboBox(colmap_opts_box)
+        _fill_seed_modes(gs_seed_combo)
+        gs_seed_combo.setToolTip(tr(SEED_MODE_TIP))
+        gs_maps_chk = CheckBox(tr("LiDAR depth and normal maps"))
+        gs_maps_chk.setToolTip(tr(LIDAR_MAPS_TIP))
+        colmap_opts_row.addWidget(BodyLabel(tr("3DGS seed:")))
+        colmap_opts_row.addWidget(gs_seed_combo)
+        colmap_opts_row.addWidget(gs_maps_chk)
+        colmap_opts_row.addStretch(1)
+        colmap_opts_box.setVisible(False)
+        box.addWidget(colmap_opts_box)
+
         lichtfeld_opts_box = QWidget(dialog)
         lichtfeld_opts_layout = _V(lichtfeld_opts_box)
         lichtfeld_opts_layout.setContentsMargins(4, 4, 4, 2)
@@ -1880,6 +1963,7 @@ class UnifiedWorkflowView(QWidget):
             else:
                 extra_notice_lbl.setText("")
 
+            colmap_opts_box.setVisible(checks['colmap'].isChecked())
             lf_checked = bool('lichtfeld' in checks and checks['lichtfeld'].isChecked())
             lichtfeld_opts_box.setVisible(lf_checked)
             mcap_checked = bool('lichtfeld_mcap' in checks and checks['lichtfeld_mcap'].isChecked())
@@ -1912,7 +1996,11 @@ class UnifiedWorkflowView(QWidget):
             return
 
         needs_build = any(extra_steps.get(f) is not None for f in chosen)
-        needs_async_export = needs_build or any(f in ('lichtfeld', 'lichtfeld_mcap') for f in chosen)
+        gs_mode, gs_points = gs_seed_combo.currentData() or SEED_MODE_CHOICES[0][1]
+        gs_maps = gs_maps_chk.isChecked()
+        needs_gs = 'colmap' in chosen and (gs_maps or gs_mode != 'full')
+        needs_lichtfeld = any(f in ('lichtfeld', 'lichtfeld_mcap') for f in chosen)
+        needs_async_export = needs_build or needs_lichtfeld or needs_gs
         chosen_quality = str(qual_combo.currentData() or "balanced")
         chosen_mesh_fmt = str(mesh_fmt_combo.currentData() or "glb")
         chosen_opt_glb = bool(chk_opt_glb.isChecked() and chosen_mesh_fmt == "glb")
@@ -1957,6 +2045,10 @@ class UnifiedWorkflowView(QWidget):
                 ])
                 if chosen_opt_glb:
                     args.append("--optimize-glb")
+            if needs_gs:
+                args.extend(["--seed-mode", gs_mode, "--seed-points", str(gs_points)])
+                if gs_maps:
+                    args.append("--lidar-maps")
             if 'lichtfeld' in chosen:
                 args.extend(["--lichtfeld-max-points", str(chosen_lf_max_pts)])
             if 'lichtfeld_mcap' in chosen:
@@ -1977,12 +2069,13 @@ class UnifiedWorkflowView(QWidget):
             self._rebuild_dynamic_step_rows([])
             self.overall_progress_bar.setValue(0)
             self.overall_progress_label.setText(tr("Overall progress: 0%"))
-            self.eta_label.setText(tr("Building & exporting...") if needs_build else tr("Exporting LichtFeld Studio package..."))
+            self.eta_label.setText(tr("Building & exporting...") if needs_build or not needs_lichtfeld
+                                   else tr("Exporting LichtFeld Studio package..."))
             self.log_console.clear()
             log_path = make_run_log_path(str(dest), f"{target_path.stem}_export")
             initial_msg = (
                 f">>> Building & Exporting Deliverables: {' '.join(args)}"
-                if needs_build
+                if needs_build or not needs_lichtfeld
                 else f">>> Exporting LichtFeld Studio Package: {' '.join(args)}"
             )
             if self.runner.start_job(
@@ -1992,11 +2085,14 @@ class UnifiedWorkflowView(QWidget):
             ):
                 self._current_log_path = log_path
                 InfoBar.info(
-                    title=tr("Building & Exporting") if needs_build else tr("Exporting LichtFeld Studio"),
+                    title=(tr("Building & Exporting") if needs_build or not needs_lichtfeld
+                           else tr("Exporting LichtFeld Studio")),
                     content=(
                         tr("Running only the required extra OpenMVS step(s); existing stages are reused.")
                         if needs_build
                         else tr("Packaging LichtFeld Studio output(s) in background. See progress in console.")
+                        if needs_lichtfeld
+                        else tr("Exporting the 3DGS dataset in the background. See progress in the console.")
                     ),
                     orient=Qt.Orientation.Horizontal,
                     position=InfoBarPosition.TOP,
@@ -2697,6 +2793,8 @@ class UnifiedWorkflowView(QWidget):
             export_ply=self.chk_ply.isChecked(),
             export_pcd=self.chk_pcd.isChecked(),
             export_colmap=self.chk_colmap.isChecked(),
+            lidar_maps=self.chk_lidar_maps.isChecked(),
+            seed_mode=self._seed_mode()[0],
             process_gps=self.process_gps_chk.isChecked(),
             method=method_key,
             recalibrate=self.recalibrate_chk.isChecked(),
@@ -3147,7 +3245,13 @@ class UnifiedWorkflowView(QWidget):
             args.append("--export-pcd")
         if self.chk_colmap.isChecked():
             args.append("--export-colmap")
-            args.extend(["--seed-percent", str(self.seed_percent_spin.value())])
+            mode, points = self._seed_mode()
+            if mode == 'full':
+                args.extend(["--seed-percent", str(self.seed_percent_spin.value())])
+            else:
+                args.extend(["--seed-mode", mode, "--seed-points", str(points)])
+            if self.chk_lidar_maps.isChecked():
+                args.append("--lidar-maps")
         if self.chk_dense.isEnabled() and self.chk_dense.isChecked():
             args.extend(["--densify", "openmvs", "--dense-quality", str(self.dense_quality_combo.currentData())])
             if self.chk_dense_mesh.isChecked() and self.chk_dense_mesh.isEnabled():
@@ -3842,6 +3946,11 @@ class UnifiedWorkflowView(QWidget):
         self.chk_dense_mesh_opt.setText(tr("Optimize GLB (Web/Draco)"))
         for program, name in (('realityscan', 'RealityScan'), ('metashape', 'Metashape')):
             self._photogrammetry_buttons[program].setText(tr("Open in {program}...", program=name))
+        self.seed_mode_label.setText(tr("3DGS seed:"))
+        for index, (label, _) in enumerate(SEED_MODE_CHOICES):
+            self.seed_mode_combo.setItemText(index, tr(label))
+        self.chk_lidar_maps.setText(tr("LiDAR depth and normal maps"))
+        self._set_gs_dataset_tooltips()
         self._toggle_seed_export_controls()
         self.seed_percent_label.setText(tr("3DGS LiDAR seed export:"))
         self.seed_percent_slider.setToolTip(tr("Choose the percentage of LiDAR points to include in the 3DGS seed."))

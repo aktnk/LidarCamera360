@@ -134,3 +134,36 @@ def test_textured_mesh_is_passed_only_with_the_dense_cloud(tmp_path, monkeypatch
         assert "--dense-mesh" not in runner.start_job.call_args.args[0]
     finally:
         view.close()
+
+
+def test_balanced_seed_and_lidar_maps_reach_the_workflow_and_the_saved_state(tmp_path):
+    for name in ("scan.bag", "camera.insv"):
+        (tmp_path / name).touch()
+    runner = ProcessRunner()
+    runner.start_job = Mock(return_value=True)
+    view = UnifiedWorkflowView(runner)
+    try:
+        view.bag_input.setText(str(tmp_path / "scan.bag"))
+        view.insv_input.setText(str(tmp_path / "camera.insv"))
+        view.out_input.setText(str(tmp_path / "output"))
+        assert view._seed_mode()[0] == "full" and not view.chk_lidar_maps.isChecked()
+
+        view.seed_mode_combo.setCurrentIndex(2)
+        view.chk_lidar_maps.setChecked(True)
+        assert not view.seed_percent_spin.isEnabled()
+        assert "2,500,000" in view.seed_point_count_label.text()
+        assert "gs_dataset" in [stage["id"] for stage in view._dynamic_stages]
+        view._start_workflow()
+        args = runner.start_job.call_args.args[0]
+        assert args[args.index("--seed-mode") + 1] == "balanced"
+        assert args[args.index("--seed-points") + 1] == "2500000"
+        assert "--lidar-maps" in args and "--seed-percent" not in args
+
+        state = view.get_workspace_state()
+        view.seed_mode_combo.setCurrentIndex(0)
+        view.chk_lidar_maps.setChecked(False)
+        assert view.seed_percent_spin.isEnabled()
+        view.apply_workspace_state(state)
+        assert view._seed_mode() == ("balanced", 2_500_000) and view.chk_lidar_maps.isChecked()
+    finally:
+        view.close()

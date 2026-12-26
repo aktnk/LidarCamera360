@@ -438,3 +438,55 @@ def test_gui_export_dialog_allows_and_dispatches_on_demand_openmvs_build(tmp_pat
         win.close()
         win.deleteLater()
         APP.processEvents()
+
+
+def test_export_dialog_passes_the_3dgs_dataset_options(tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QFileDialog
+    from raven_app.views.unified_workflow_view import SEED_MODE_CHOICES, _select_seed_mode
+
+    monkeypatch.setattr(app_config, "get_config_path", lambda: tmp_path / "settings.json")
+    monkeypatch.setattr("raven_app.views.unified_workflow_view.get_openmvs_bin", lambda: tmp_path / "no.exe")
+    app_config.save_config({"theme": "dark", "language": "en", "recent_projects": []})
+    ws = tmp_path / "ws"
+    sparse = ws / "colmap_3dgs" / "sparse" / "0"
+    sparse.mkdir(parents=True)
+    (ws / "colmap_3dgs" / "images").mkdir()
+    (sparse / "cameras.txt").write_text("1 PINHOLE 4 4 2 2 2 2\n")
+    (sparse / "images.txt").write_text("1 1 0 0 0 0 0 0 1 a.jpg\n\n")
+    write_ply(sparse / "points3D.ply", np.array([[0.0, 0.0, 1.0]]), np.array([[255, 0, 0]], np.uint8))
+    (ws / "deliverables").mkdir()
+    write_ply(ws / "deliverables" / "cloud.ply", np.array([[0.0, 0.0, 1.0]]), np.array([[255, 0, 0]], np.uint8))
+    lc_project.write_project(ws, dt_sync=0.0, scanner="raven", app_version="0.5.0")
+
+    set_language("en")
+    win = RavenMainWindow()
+    try:
+        wf = win.workflow_view
+        shown = []
+
+        def fake_exec(dialog):
+            boxes = dialog.findChildren(CheckBox)
+            maps = next(c for c in boxes if c.text() == "LiDAR depth and normal maps")
+            shown.append(maps.isHidden() or maps.parentWidget().isHidden())
+            next(c for c in boxes if "COLMAP" in c.text()).setChecked(True)
+            shown.append(maps.isHidden() or maps.parentWidget().isHidden())
+            maps.setChecked(True)
+            combo = next(c for c in dialog.findChildren(type(wf.seed_mode_combo))
+                         if c.count() == len(SEED_MODE_CHOICES) and c.itemData(0) == SEED_MODE_CHOICES[0][1])
+            _select_seed_mode(combo, "balanced", 4_000_000)
+            return QDialog.DialogCode.Accepted
+
+        jobs = []
+        monkeypatch.setattr(QDialog, "exec", fake_exec)
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(tmp_path / "out")))
+        monkeypatch.setattr(wf.runner, "start_job", lambda args, **_: jobs.append(list(args)) or True)
+        wf._action_export_from_project(ws)
+        assert shown[1] is False
+        args = jobs[0]
+        assert "colmap" in args and "--lidar-maps" in args and "--build-missing" not in args
+        assert args[args.index("--seed-mode") + 1] == "balanced"
+        assert args[args.index("--seed-points") + 1] == "4000000"
+    finally:
+        win.close()
+        win.deleteLater()
+        APP.processEvents()

@@ -6,6 +6,20 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
+## [Unreleased]
+
+### 🎯 3DGS dataset
+- **LiDAR depth and normal maps for the 3DGS dataset** (*LiDAR depth and normal maps*, `--lidar-maps`): one of each
+  for every fisheye photo, in the format Spirula Studio trains with.
+- **Balanced 3DGS seed** (`--seed-mode balanced`, `--seed-points`): the LiDAR cloud thinned to at most 2.5 M points,
+  with more of them on edges and colour changes, without its uncoloured points and with SfM points where the LiDAR has
+  nothing. The full cloud fills the trainer's splat budget and leaves none for the far scenery. It stays in the dataset
+  as `points3D_lidar_only`, and dense photogrammetry and the LichtFeld export still read it.
+- Both are in the workflow, in *Export from project* and in the new `prepare-3dgs` command for a dataset you already
+  have. Both are off by default.
+
+---
+
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing
