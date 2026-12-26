@@ -100,6 +100,32 @@ const float FALLBACK_SCORE = 1e-9;
 // such as the ground under the operator.
 const float OTHER_TIME_SCORE = 1e-18;
 
+// A point on the sky (mask value between 0 and 1, see colour_sky.py) belongs to an object that is a little wider in the
+// cloud than in the photo. It takes the colour of the nearest object pixel, and only when it has no other.
+const float SKY_SCORE = 1e-27;
+
+// Centre of the nearest usable pixel no farther than `reach`, or a negative position.
+vec2 nearest_object(ivec2 pixel, float reach) {
+    ivec2 size = textureSize(cameraTexture, 0);
+    float best = reach * reach + 1.0;
+    vec2 found = vec2(-1.0);
+    for (int ring = 0; ring * ring < best; ++ring) {
+        for (int dy = -ring; dy <= ring; ++dy) {
+            int stride = abs(dy) == ring ? 1 : 2 * ring;
+            for (int dx = -ring; dx <= ring; dx += max(stride, 1)) {
+                ivec2 p = pixel + ivec2(dx, dy);
+                float d2 = float(dx * dx + dy * dy);
+                if (d2 >= best || any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) continue;
+                if (texelFetch(cameraTexture, p, 0).a == 1.0) {
+                    best = d2;
+                    found = vec2(p);
+                }
+            }
+        }
+    }
+    return found;
+}
+
 // Nearest depth in a cell of the depth grid, or a negative number when the cell is empty.
 float cell_depth(ivec2 cell) {
     if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, zbuf_size))) return -1.0;
@@ -169,10 +195,11 @@ void main() {
     // Reject all four bilinear taps if any touches an excluded person pixel.
     // Unmasked RVC1 images have alpha 1 everywhere.
     ivec2 pixel = ivec2(floor(uv));
-    if (texelFetch(cameraTexture, pixel, 0).a < 1.0 ||
-        texelFetch(cameraTexture, pixel + ivec2(1, 0), 0).a < 1.0 ||
-        texelFetch(cameraTexture, pixel + ivec2(0, 1), 0).a < 1.0 ||
-        texelFetch(cameraTexture, pixel + ivec2(1, 1), 0).a < 1.0) return;
+    float usable = min(min(texelFetch(cameraTexture, pixel, 0).a, texelFetch(cameraTexture, pixel + ivec2(1, 0), 0).a),
+                       min(texelFetch(cameraTexture, pixel + ivec2(0, 1), 0).a,
+                           texelFetch(cameraTexture, pixel + ivec2(1, 1), 0).a));
+    if (usable == 0.0) return;
+    bool on_sky = usable < 1.0;
 
     // 1. Occlusion Check against Z-Buffer
     int ug = clamp(int(floor(u / zbuf_scale.x)), 0, zbuf_size.x - 1);
@@ -211,6 +238,7 @@ void main() {
         rank = FALLBACK_SCORE;
     }
     if (other_time) rank = OTHER_TIME_SCORE;
+    if (on_sky) rank = SKY_SCORE;
 
     // 2. Score calculation: favors closer and center-of-lens rays
     float norm_r = r_px / max_radius;
@@ -226,6 +254,11 @@ void main() {
         // Hardware bilinear texture sampling
         vec2 norm_uv = vec2((u + 0.5) / (zbuf_scale.x * float(zbuf_size.x)), (v + 0.5) / (zbuf_scale.y * float(zbuf_size.y)));
         vec3 sampled_rgb = texture(cameraTexture, norm_uv).rgb;
+        if (on_sky) {
+            vec2 object = nearest_object(pixel, clamp(0.25 * intrinsics1.x / d, 2.0, 40.0));
+            if (object.x < 0.0) return;
+            sampled_rgb = texelFetch(cameraTexture, ivec2(object), 0).rgb;
+        }
 
         // RVC1/RVC2 and zero-coefficient RVC3 retain the original exact path.
         // Correct each sampled observation in linear sRGB without rewriting

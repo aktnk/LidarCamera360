@@ -25,6 +25,7 @@ import functools
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime
 from pathlib import Path
 import numpy as np
@@ -35,8 +36,9 @@ from scipy.spatial.transform import Slerp
 from scipy.ndimage import minimum_filter
 from raven_app.video import frame_time
 from raven_app.slam_source import active_slam_dir
-from raven_app.person_masks import check_masks_match_frames, load_keep_mask, keep_samples, masked_operator_keep
+from raven_app.person_masks import check_masks_match_frames, keep_samples, masked_operator_keep
 from raven_app.vulkan_engine import get_vulkan_bin, colorize_views
+from raven_app.colour_sky import SkyMarker
 from raven_app.time_gating import DEFAULT_TIME_WINDOW_S, point_scan_times, window_slice
 from raven_app.dynamic_filter import load_static_keep, person_vote_keep, removal_fringe_keep
 
@@ -410,6 +412,12 @@ def first_choice_scores(top_scores):
     return np.where(real.any(axis=1, keepdims=True), top_scores * real, top_scores / FALLBACK_SCORE)
 
 
+def _read_photo(path):
+    """BGR photo, or None; cv2.imread cannot open paths with non-ASCII characters on Windows."""
+    path = Path(path)
+    return cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR) if path.is_file() else None
+
+
 def _project_into(points, R_cw, center, params, width, height):
     """(point indices, u, v, distances, relative radii) of the points inside one photo's image circle."""
     P_cam = (R_cw @ (points - center).T).T
@@ -428,51 +436,76 @@ def _project_into(points, R_cw, center, params, width, height):
     return kept[inside], u[inside], v[inside], distances[kept][inside], r[inside]
 
 
-def add_other_time_views(points, point_times, time_window, views, top_scores, top_colors, images_dir,
-                         masks_dir=None, photo_views=None, grid=960):
-    """Colour points without any observation from photos outside their time window (CPU counterpart of `other_time`).
+def add_remaining_views(points, point_times, time_window, views, top_scores, top_colors, marker,
+                        photo_views=None, grid=960):
+    """Colour points without any observation (CPU counterpart of `other_time` and `on_sky` in colorize_consensus.comp).
 
-    The ground under the operator, for one, is only visible before and after they pass it. Occlusion is still tested
-    against the points scanned around the photo's own time. ``views``: (path, R_cw, centre, params, time), with
-    two params for an equirectangular photo."""
+    First from photos outside their time window: the ground under the operator, for one, is only visible before and
+    after they pass it. Occlusion is still tested against the points scanned around the photo's own time. Then, where
+    the point falls on the sky, from the nearest pixel of the object in front of it.
+    ``views``: (path, R_cw, centre, params, time or None), with two params for an equirectangular photo.
+    ``marker``: colour_sky.SkyMarker."""
+    from scipy.ndimage import distance_transform_edt
+
+    from raven_app.colour_sky import SKY, reach_px
     from raven_app.photometric import apply_rgb
 
     def cells(u, v, width, height):
         return (np.minimum((v * grid / height).astype(int), grid - 1) * grid
                 + np.minimum((u * grid / width).astype(int), grid - 1))
 
-    todo = np.flatnonzero(~np.any(top_scores > 0, axis=1))
-    if not len(todo):
-        return
-    for path, R_cw, center, params, view_time in views:
-        window = window_slice(point_times, view_time, time_window)
-        late = todo[(todo < window.start) | (todo >= window.stop)]
-        image = cv2.imread(str(path))
-        if image is None or not len(late) or window.stop <= window.start:
-            continue
-        height, width = image.shape[:2]
+    for on_sky in (False, True):
+        todo = np.flatnonzero(~np.any(top_scores > 0, axis=1))
+        for path, R_cw, center, params, view_time in views if len(todo) else ():
+            window = slice(0, len(points)) if view_time is None else window_slice(point_times, view_time, time_window)
+            wanted = todo if on_sky else todo[(todo < window.start) | (todo >= window.stop)]
+            image = _read_photo(path) if len(wanted) and window.stop > window.start else None
+            if image is None:
+                continue
+            height, width = image.shape[:2]
+            kept, u, v, distances, r = _project_into(points[wanted], R_cw, center, params, width, height)
+            if not len(kept):
+                continue
+            _, ou, ov, front, _ = _project_into(points[window], R_cw, center, params, width, height)
+            visible = visible_at_other_time(distances, cells(u, v, width, height), grid, grid,
+                                            (front, cells(ou, ov, width, height)))
+            keep_mask = marker.mask(path, R_cw, center, params, image)
+            x, y = np.floor(u).astype(int), np.floor(v).astype(int)
+            if on_sky:
+                taps = np.stack([keep_mask[y, x], keep_mask[y, x + 1], keep_mask[y + 1, x], keep_mask[y + 1, x + 1]])
+                visible &= (taps > 0).all(0) & (taps == SKY).any(0)
+                if not visible.any():
+                    continue
+                away, (row, column) = distance_transform_edt(keep_mask != 255, return_indices=True)
+                visible &= (away[y, x] <= reach_px(params[0], distances)) & (keep_mask[row[y, x], column[y, x]] == 255)
+            else:
+                visible &= keep_samples(keep_mask, u, v)
+            scores = (1.0 - 0.5 * r ** 2) / np.maximum(distances, 0.5) ** 1.5
+            target = wanted[kept]
+            slot = np.argmin(top_scores[target], axis=1)
+            better = visible & (scores > top_scores[target, slot])
+            if not np.any(better):
+                continue
+            target, slot, u, v, x, y = (values[better] for values in (target, slot, u, v, x, y))
+            if on_sky:
+                rgb = image[row[y, x], column[y, x], ::-1].astype(np.float64)
+            else:
+                rgb = sample_bilinear(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), u, v)
+            if photo_views is not None:
+                name = Path(path).relative_to(marker.images_dir).as_posix()
+                rgb = apply_rgb(rgb, u, v, params, photo_views.get(name))
+            top_scores[target, slot] = scores[better]
+            top_colors[target, slot] = rgb
 
-        _, u, v, distances, _ = _project_into(points[window], R_cw, center, params, width, height)
-        occluders = distances, cells(u, v, width, height)
-        kept, u, v, distances, r = _project_into(points[late], R_cw, center, params, width, height)
-        visible = visible_at_other_time(distances, cells(u, v, width, height), grid, grid, occluders)
-        if masks_dir is not None:
-            keep_mask = load_keep_mask(path, images_dir, masks_dir)
-            if keep_mask.shape != (height, width):
-                raise ValueError(f"Person mask dimensions do not match {path}")
-            visible &= keep_samples(keep_mask, u, v)
-        scores = (1.0 - 0.5 * r ** 2) / np.maximum(distances, 0.5) ** 1.5
-        target = late[kept]
-        slot = np.argmin(top_scores[target], axis=1)
-        better = visible & (scores > top_scores[target, slot])
-        if not np.any(better):
-            continue
-        target, slot, u, v = target[better], slot[better], u[better], v[better]
-        rgb = sample_bilinear(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), u, v)
-        if photo_views is not None:
-            rgb = apply_rgb(rgb, u, v, params, photo_views.get(Path(path).relative_to(images_dir).as_posix()))
-        top_scores[target, slot] = scores[better]
-        top_colors[target, slot] = rgb
+
+def _colorize_views_without_sky(points, views, work_dir, marker, **options):
+    """`colorize_views` with the sky of the photos marked in their masks."""
+    if not marker.any_sky(views):
+        return colorize_views(points, views, work_dir, masks_dir=marker.masks_dir, images_dir=marker.images_dir, **options)
+    print("[*] Marking the sky in the photos...")
+    with tempfile.TemporaryDirectory(prefix='sky-', dir=work_dir) as folder:
+        return colorize_views(points, views, work_dir, masks_dir=marker.write(views, folder),
+                              images_dir=marker.images_dir, **options)
 
 
 def sample_bilinear(image, u, v):
@@ -1918,7 +1951,8 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
     operator_views = []
     gpu_views = [] if use_vulkan and get_vulkan_bin().is_file() and not is_equirect_cam else None
     gpu_view_times = []
-    timed_views = []  # CPU only, for add_other_time_views
+    cpu_views = []
+    marker = SkyMarker(pts_lidar, images_dir, view_masks)
     K_VIEWS = 3
     top_scores = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS), dtype=np.float32)
     top_colors = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS, 3), dtype=np.uint8)
@@ -1959,8 +1993,7 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
             gpu_views.append((img_path, R_cw_lidar, C_lidar, view_params))
             gpu_view_times.append(view_time)
             continue
-        if view_time is not None:
-            timed_views.append((img_path, R_cw_lidar, C_lidar, view_params, view_time))
+        cpu_views.append((img_path, R_cw_lidar, C_lidar, view_params, view_time))
 
         window = (window_slice(point_times, view_time, time_window)
                   if view_time is not None else slice(0, n_pts))
@@ -2013,12 +2046,10 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
 
         first_choice = visible_depths(d_c, flat_idx, zbuf_w, zbuf_h)
         vis_mask = first_choice | visible_on_slope(d_c, flat_idx, zbuf_w, zbuf_h)
-        if masks_dir is not None:
-            keep_mask = load_keep_mask(img_path, images_dir, view_masks)
-            source = cv2.imread(str(img_path))
-            if source is None or keep_mask.shape != source.shape[:2]:
-                raise ValueError(f"Person mask dimensions do not match {img_path}")
-            vis_mask &= keep_samples(keep_mask, u_c, v_c)
+        source = _read_photo(img_path)
+        if source is None:
+            continue
+        vis_mask &= keep_samples(marker.mask(img_path, R_cw_lidar, C_lidar, view_params, source), u_c, v_c)
         if not np.any(vis_mask):
             continue
 
@@ -2041,7 +2072,7 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
         u_ins = u_vis[can_insert]
         v_ins = v_vis[can_insert]
 
-        img_bgr = cv2.imread(str(img_path))
+        img_bgr = _read_photo(img_path)
         if img_bgr is None:
             continue
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
@@ -2060,10 +2091,10 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
 
     print("[*] Solving statistical consensus SfM...")
     if gpu_views is not None:
-        colors = colorize_views(pts_lidar, gpu_views, dataset_dir, masks_dir=view_masks, images_dir=images_dir,
-                                point_times=point_times, view_times=gpu_view_times,
-                                time_window=time_window if point_times is not None else 0.0,
-                                **({'photometric': photo_views} if photo_views is not None else {}))
+        colors = _colorize_views_without_sky(pts_lidar, gpu_views, dataset_dir, marker,
+                                             point_times=point_times, view_times=gpu_view_times,
+                                             time_window=time_window if point_times is not None else 0.0,
+                                             **({'photometric': photo_views} if photo_views is not None else {}))
         if colors is None:
             return colorize_via_spirula_sfm(dataset_dir, fps=fps, use_vulkan=False, masks_dir=masks_dir,
                                            operator_radius=operator_radius, photometric=photometric,
@@ -2072,8 +2103,7 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
                                            calib_json_path=calib_json_path, include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
-        add_other_time_views(pts_lidar, point_times, time_window, timed_views, top_scores, top_colors, images_dir,
-                             view_masks if masks_dir is not None else None, photo_views)
+        add_remaining_views(pts_lidar, point_times, time_window, cpu_views, top_scores, top_colors, marker, photo_views)
         top_scores = first_choice_scores(top_scores)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)
 
@@ -2320,7 +2350,8 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
     operator_views = []
     gpu_views = [] if use_vulkan and get_vulkan_bin().is_file() and not is_equirect else None
     gpu_view_times = []
-    timed_views = []  # CPU only, for add_other_time_views
+    cpu_views = []
+    marker = SkyMarker(pts_lidar, images_dir, view_masks)
     K_VIEWS = 3
     top_scores = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS), dtype=np.float32)
     top_colors = np.zeros((n_pts if gpu_views is None else 0, K_VIEWS, 3), dtype=np.uint8)
@@ -2436,8 +2467,7 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
             gpu_views.append((img_path, R_cw, p_cam, params))
             gpu_view_times.append(view_time)
             continue
-        if point_times is not None and view_time is not None:
-            timed_views.append((img_path, R_cw, p_cam, (0.0, 0.0) if model == "EQUIRECTANGULAR" else params, view_time))
+        cpu_views.append((img_path, R_cw, p_cam, (0.0, 0.0) if model == "EQUIRECTANGULAR" else params, view_time))
 
         window = (window_slice(point_times, view_time, time_window)
                   if point_times is not None and view_time is not None else slice(0, n_pts))
@@ -2445,7 +2475,7 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
             continue
         pts_view = pts_lidar[window]
 
-        img_bgr = cv2.imread(str(img_path))
+        img_bgr = _read_photo(img_path)
         if img_bgr is None:
             continue
         height, width = img_bgr.shape[:2]
@@ -2481,11 +2511,7 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
         vg = np.clip(np.floor(v / scale_y).astype(np.int32), 0, zbuf_h - 1)
         first_choice = visible_depths(distances, vg * zbuf_w + ug, zbuf_w, zbuf_h)
         visible = first_choice | visible_on_slope(distances, vg * zbuf_w + ug, zbuf_w, zbuf_h)
-        if masks_dir is not None:
-            keep_mask = load_keep_mask(img_path, images_dir, view_masks)
-            if keep_mask.shape != img_bgr.shape[:2]:
-                raise ValueError(f'Person mask dimensions do not match {img_path}')
-            visible &= keep_samples(keep_mask, u, v)
+        visible &= keep_samples(marker.mask(*cpu_views[-1][:4], image=img_bgr), u, v)
         if not np.any(visible):
             continue
         u_vis, v_vis = u[visible], v[visible]
@@ -2514,10 +2540,10 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
 
     print("[*] Solving statistical consensus and removing projection outliers...")
     if gpu_views is not None:
-        colors = colorize_views(pts_lidar, gpu_views, dataset_dir, masks_dir=view_masks, images_dir=images_dir,
-                                point_times=point_times, view_times=gpu_view_times,
-                                time_window=time_window if point_times is not None else 0.0,
-                                **({'photometric': photo_views} if photo_views is not None else {}))
+        colors = _colorize_views_without_sky(pts_lidar, gpu_views, dataset_dir, marker,
+                                             point_times=point_times, view_times=gpu_view_times,
+                                             time_window=time_window if point_times is not None else 0.0,
+                                             **({'photometric': photo_views} if photo_views is not None else {}))
         if colors is None:
             return colorize_via_direct_rigid(dataset_dir, calib_json_path, fps=fps, dt_override=dt_sync, use_vulkan=False,
                                              masks_dir=masks_dir, operator_radius=operator_radius,
@@ -2527,8 +2553,7 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
                                              include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
-        add_other_time_views(pts_lidar, point_times, time_window, timed_views, top_scores, top_colors, images_dir,
-                             view_masks if masks_dir is not None else None, photo_views)
+        add_remaining_views(pts_lidar, point_times, time_window, cpu_views, top_scores, top_colors, marker, photo_views)
         top_scores = first_choice_scores(top_scores)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)
 

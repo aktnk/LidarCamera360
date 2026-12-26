@@ -39,12 +39,13 @@ void main() {
     vec3 s = scores[idx].xyz;
     uvec3 c_raw = colors[idx].xyz;
 
-    // Only the best kind of observation a point has counts: normal, FALLBACK_SCORE or OTHER_TIME_SCORE
-    // (see colorize_consensus.comp).
+    // Only the best kind of observation a point has counts: normal, FALLBACK_SCORE, OTHER_TIME_SCORE
+    // or SKY_SCORE (see colorize_consensus.comp).
     float best = max(s.x, max(s.y, s.z));
     if (best >= 1e-6) s *= vec3(greaterThanEqual(s, vec3(1e-6)));
     else if (best >= 1e-15) s *= vec3(greaterThanEqual(s, vec3(1e-15))) * 1e9;
-    else s *= 1e18;
+    else if (best >= 1e-24) s *= vec3(greaterThanEqual(s, vec3(1e-24))) * 1e18;
+    else s *= 1e27;
 
     int valid_views = 0;
     if (s.x > 0.0) valid_views++;

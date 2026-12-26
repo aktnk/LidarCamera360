@@ -330,7 +330,7 @@ def compute_colorize_signature(
         "coverage_mode": str(coverage_mode or "off"),
         "coverage_scope": str(coverage_scope or "all"),
         "selected_images": sorted(selected_images) if selected_images is not None else None,
-        "occlusion_test": 3,  # raise it when the colours change for the same settings
+        "occlusion_test": 4,  # raise it when the colours change for the same settings
         "third_cameras": [
             c.to_dict() if hasattr(c, "to_dict") else str(c) for c in (third_cfgs or ())
         ],

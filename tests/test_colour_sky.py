@@ -1,0 +1,113 @@
+"""Points that spread beyond an object take its colour, not that of the sky behind it."""
+import cv2
+import numpy as np
+import pytest
+
+from raven_app import openmvs_dense as od
+from raven_app import vulkan_engine
+from raven_app.colour_sky import SKY, SkyMarker, mark_sky, reach_px
+from scripts import pipeline_auto_calibrator_and_colorizer as pipeline
+
+SIZE = 1200
+FOCAL = SIZE / od.FISHEYE_FOV
+PARAMS = [FOCAL, FOCAL, SIZE / 2, SIZE / 2] + [0.0] * 8
+LEVEL = np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])       # looks along +y, z up
+WALL, SKY_BGR, GROUND = (60, 80, 120), (225, 205, 190), (90, 95, 100)
+TOP = 3.0
+
+
+@pytest.fixture
+def street(tmp_path):
+    """A 3 m high wall under the sky, and its cloud: rows above the edge as the scanner smears them."""
+    rays = od.equidistant_rays(SIZE)[0] @ LEVEL
+    height = rays[:, 2] * 5 / np.maximum(rays[:, 1], 1e-6)
+    photo = np.full((SIZE * SIZE, 3), SKY_BGR, np.uint8)
+    photo[(height < TOP) & (rays[:, 1] > 0.02)] = WALL
+    photo[rays[:, 2] < 0] = GROUND
+    path = tmp_path / 'fotos_\u5199\u771f' / 'cam0' / 'a.png'
+    path.parent.mkdir(parents=True)
+    cv2.imencode('.png', photo.reshape(SIZE, SIZE, 3))[1].tofile(str(path))
+
+    def rows(z):
+        x, z = (a.ravel() for a in np.meshgrid(np.arange(-8, 8, 0.04), z))
+        return np.column_stack([x, np.full(x.size, 5.0), z])
+    parts = {'wall': rows(np.arange(0.3, 2.9, 0.04)), 'smeared': rows([3.06, 3.12]), 'far off': rows([3.8])}
+    names = np.concatenate([[k] * len(p) for k, p in parts.items()])
+    return path, np.concatenate(list(parts.values())), names
+
+
+def check(colours, names):
+    for name in ('wall', 'smeared'):
+        assert (np.abs(colours[names == name].astype(int) - WALL[::-1]).max(1) <= 3).mean() > 0.98, name
+    assert (colours[names == 'far off'] == 180).all()
+
+
+def test_the_sky_next_to_the_wall_is_marked(street):
+    path, points, _ = street
+    marker = SkyMarker(points, path.parents[1])
+    view = path, LEVEL, np.zeros(3), PARAMS
+    assert marker.any_sky([view])
+    mask = marker.mask(*view)
+    assert set(np.unique(mask)) == {SKY, 255}
+    photo = cv2.imdecode(np.fromfile(path, np.uint8), 1)
+    middle = np.s_[SIZE // 4:SIZE // 2 - 20, SIZE // 2 - 150:SIZE // 2 + 150]
+    is_sky = (photo[middle] == SKY_BGR).all(-1)
+    assert is_sky.any() and (~is_sky).any()
+    assert (mask[middle][is_sky] == SKY).mean() > 0.99 and (mask[middle][~is_sky] == 255).mean() > 0.98
+
+
+def test_people_stay_excluded_and_other_lenses_are_left_alone(street, tmp_path):
+    path, points, _ = street
+    people = np.full((SIZE, SIZE), 255, np.uint8)
+    people[:, :SIZE // 2] = 0
+    target = tmp_path / 'masks' / 'cam0' / 'a.png.png'
+    target.parent.mkdir(parents=True)
+    cv2.imwrite(str(target), people)
+    marker = SkyMarker(points, path.parents[1], tmp_path / 'masks')
+    mask = marker.mask(path, LEVEL, np.zeros(3), PARAMS)
+    assert (mask[:, :SIZE // 2] == 0).all() and (mask == SKY).any()
+    pinhole = PARAMS[:11] + [-999.0]
+    np.testing.assert_array_equal(marker.mask(path, LEVEL, np.zeros(3), pinhole), people)
+    assert not marker.any_sky([(path, LEVEL, np.zeros(3), pinhole)])
+
+
+def test_no_sky_under_a_ceiling(street):
+    path, points, _ = street
+    x, y = (a.ravel() for a in np.meshgrid(np.arange(-20, 20, 0.05), np.arange(-20, 20, 0.05)))
+    marker = SkyMarker(np.vstack([points, np.column_stack([x, y, np.full(x.size, 2.0)])]), path.parents[1])
+    assert not marker.any_sky([(path, LEVEL, np.zeros(3), PARAMS)])
+
+
+def test_wires_keep_their_core_and_lose_their_blended_and_sharpened_rim():
+    photo = np.full((400, 400, 3), SKY_BGR, np.uint8)
+    profile = {197: 245, 198: 245, 199: 150, 200: 60, 201: 60, 202: 150, 203: 245, 204: 245}
+    for column, value in profile.items():
+        photo[:, column] = value
+    seed = np.ones((400, 400), bool)
+    seed[:, 190:212] = False
+    sky = mark_sky(photo, seed)[50:350]
+    assert not sky[:, 200:202].any()
+    assert sky[:, [199, 202]].all() and sky[:, [197, 198, 203, 204]].all() and sky[:, 100:190].all()
+
+
+def test_reach_is_a_length_in_the_scene():
+    np.testing.assert_allclose(reach_px(1000, np.array([1.0, 10.0, 1000.0])), [40, 25, 2])
+
+
+def test_cpu_colours_smeared_points_like_the_wall(street):
+    path, points, names = street
+    scores, colours = np.zeros((len(points), 3), np.float32), np.full((len(points), 3, 3), 180, np.uint8)
+    wall = names == 'wall'
+    scores[wall, 0], colours[wall, 0] = 1.0, WALL[::-1]
+    pipeline.add_remaining_views(points, None, 0.0, [(path, LEVEL, np.zeros(3), PARAMS, None)], scores, colours,
+                                 SkyMarker(points, path.parents[1]))
+    check(colours[np.arange(len(points)), scores.argmax(1)], names)
+
+
+@pytest.mark.skipif(not vulkan_engine.vulkan_status()['ready'], reason='Native Vulkan colorizer unavailable')
+def test_gpu_colours_smeared_points_like_the_wall(street, tmp_path):
+    path, points, names = street
+    colours = pipeline._colorize_views_without_sky(points, [(path, LEVEL, np.zeros(3), PARAMS)], tmp_path,
+                                                   SkyMarker(points, path.parents[1]))
+    check(colours, names)
+    assert not list(tmp_path.glob('sky-*'))

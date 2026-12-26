@@ -1,4 +1,6 @@
 """Second occlusion test: grazing surfaces are coloured, points behind a sparse foreground are not."""
+from types import SimpleNamespace
+
 import cv2
 import numpy as np
 import pytest
@@ -113,8 +115,9 @@ def test_cpu_uses_photos_of_another_time_only_where_the_surface_was(tmp_path, ph
     scores, colours = np.zeros((len(points), 3), np.float32), np.full((len(points), 3, 3), 180, np.uint8)
     own = names == 'own time'
     scores[own, 0], colours[own, 0] = 1.0, (40, 140, 210)
-    pipeline.add_other_time_views(points, times, 6.0, [(path, np.eye(3), np.zeros(3), PARAMS, 0.0)],
-                                  scores, colours, tmp_path, photo_views=photo_views)
+    no_sky = SimpleNamespace(images_dir=tmp_path, mask=lambda *_: np.full((SIZE, SIZE), 255, np.uint8))
+    pipeline.add_remaining_views(points, times, 6.0, [(path, np.eye(3), np.zeros(3), PARAMS, 0.0)],
+                                 scores, colours, no_sky, photo_views=photo_views)
     assert (scores[own] == [1, 0, 0]).all()             # what had a colour is not touched
     check_other_time(colours[np.arange(len(points)), scores.argmax(1)], names)
 
