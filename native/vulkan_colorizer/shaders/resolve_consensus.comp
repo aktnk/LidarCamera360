@@ -39,6 +39,10 @@ void main() {
     vec3 s = scores[idx].xyz;
     uvec3 c_raw = colors[idx].xyz;
 
+    // Fallback observations (FALLBACK_SCORE in colorize_consensus.comp) count only when there is no other.
+    if (max(s.x, max(s.y, s.z)) >= 1e-6) s *= vec3(greaterThanEqual(s, vec3(1e-6)));
+    else s *= 1e9;
+
     int valid_views = 0;
     if (s.x > 0.0) valid_views++;
     if (s.y > 0.0) valid_views++;

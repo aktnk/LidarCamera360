@@ -92,6 +92,26 @@ vec3 apply_ppisp_homography(vec3 rgb) {
     return clamp(vec3(red, green, total - red - green), vec3(0.0), vec3(1.0));
 }
 
+// Observations that only pass the second occlusion test rank below every other one; resolve_consensus.comp
+// uses them for points that have nothing better. Real scores stay above 1e-6 (6 km).
+const float FALLBACK_SCORE = 1e-9;
+
+// Nearest depth in a cell of the depth grid, or a negative number when the cell is empty.
+float cell_depth(ivec2 cell) {
+    if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, zbuf_size))) return -1.0;
+    uint depth_fixed = depth_grid[cell.y * zbuf_size.x + cell.x];
+    return depth_fixed == 0xffffffffu ? -1.0 : float(depth_fixed) / 1000.0;
+}
+
+bool is_behind(float d, float front) {
+    return front >= 0.0 && d > front + max(0.03, 0.01 * front);
+}
+
+// Does the nearer cell on one side hide the point? Not when the surface goes on away from it on the other side.
+bool hidden_by(float d, float front, float opposite) {
+    return is_behind(d, front) && (opposite < 0.0 || opposite - d < 0.3 * (d - front));
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= num_points) return;
@@ -170,13 +190,26 @@ void main() {
     if (nearest_depth_fixed == 0xffffffffu) return;
     float nearest_d = float(nearest_depth_fixed) / 1000.0;
     float visibility_tolerance = max(0.03, 0.01 * nearest_d);
-    if (d > nearest_d + visibility_tolerance) return;
+    float rank = 1.0;
+    if (d > nearest_d + visibility_tolerance) {
+        // A surface seen at a grazing angle has nearer points of its own in the next cell, and farther ones in
+        // the cell opposite. At the outline of an object, or behind a fence, the opposite cell is not farther.
+        ivec2 cell = ivec2(ug, vg);
+        if (is_behind(d, cell_depth(cell))) return;
+        const ivec2 sides[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
+        for (int i = 0; i < 4; ++i) {
+            float a = cell_depth(cell + sides[i]);
+            float b = cell_depth(cell - sides[i]);
+            if (hidden_by(d, a, b) || hidden_by(d, b, a)) return;
+        }
+        rank = FALLBACK_SCORE;
+    }
 
     // 2. Score calculation: favors closer and center-of-lens rays
     float norm_r = r_px / max_radius;
     float angle_weight = 1.0 - 0.5 * norm_r * norm_r;
     float dist_weight = pow(max(d, 0.5), 1.5);
-    float score = angle_weight / dist_weight;
+    float score = rank * angle_weight / dist_weight;
 
     // 3. Top-3 Consensus Slot Insertion
     vec3 cur_scores = scores[idx].xyz;

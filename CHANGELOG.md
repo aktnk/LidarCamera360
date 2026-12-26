@@ -6,6 +6,16 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
+## [Unreleased]
+
+### 🎨 Coloured cloud
+- **Far fewer grey points on ground and walls seen at a grazing angle.** The occlusion test took the nearer part of
+  the same surface, in the next cell of the depth grid, for something in front of it. Points it leaves without a colour
+  now get a second test, which accepts them when the surface goes on, farther away, on the opposite side. Points at
+  the outline of an object or behind a fence stay grey, and points that had a colour keep it.
+
+---
+
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing

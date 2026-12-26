@@ -353,6 +353,41 @@ def visible_depths(distances, flat_indices, width, height):
     return distances <= nearest + np.maximum(0.03, 0.01 * nearest)
 
 
+# Observations that only pass `visible_on_slope` rank below every other one (real scores stay above 1e-6).
+FALLBACK_SCORE = 1e-9
+
+
+def visible_on_slope(distances, flat_indices, width, height):
+    """Second occlusion test, for points `visible_depths` rejects.
+
+    A surface seen at a grazing angle has nearer points of its own in the next cell, and farther ones in the cell
+    opposite. At the outline of an object, or behind a fence, the opposite cell is not farther.
+    Same rule as `hidden_by` in colorize_consensus.comp."""
+    depth = np.full((height + 2) * (width + 2), np.inf, dtype=np.float32)
+    cell = (flat_indices // width + 1) * (width + 2) + flat_indices % width + 1
+    np.minimum.at(depth, cell, np.floor(distances * 1000).astype(np.float32) / 1000)
+
+    def behind(front):
+        return distances > front + np.maximum(0.03, 0.01 * front)
+
+    def hidden_by(front, opposite):
+        nearer = behind(front)
+        rise = np.where(np.isfinite(opposite), opposite, -np.inf) - distances
+        return nearer & (rise < 0.3 * (distances - np.where(nearer, front, 0)))
+
+    hidden = behind(depth[cell])
+    for step in (1, width + 2, width + 3, width + 1):
+        a, b = depth[cell - step], depth[cell + step]
+        hidden |= hidden_by(a, b) | hidden_by(b, a)
+    return ~hidden
+
+
+def first_choice_scores(top_scores):
+    """Scores with the fallback observations dropped from every point that has a better one."""
+    real = top_scores >= 1e-6
+    return np.where(real.any(axis=1, keepdims=True), top_scores * real, top_scores / FALLBACK_SCORE)
+
+
 def sample_bilinear(image, u, v):
     x, y = np.floor(u).astype(int), np.floor(v).astype(int)
     dx, dy = (u-x)[:, None], (v-y)[:, None]
@@ -1886,7 +1921,8 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
         vg = np.clip(np.floor(v_c * zbuf_h / camera['height']).astype(np.int32), 0, zbuf_h - 1)
         flat_idx = vg * zbuf_w + ug
 
-        vis_mask = visible_depths(d_c, flat_idx, zbuf_w, zbuf_h)
+        first_choice = visible_depths(d_c, flat_idx, zbuf_w, zbuf_h)
+        vis_mask = first_choice | visible_on_slope(d_c, flat_idx, zbuf_w, zbuf_h)
         if masks_dir is not None:
             keep_mask = load_keep_mask(img_path, images_dir, view_masks)
             source = cv2.imread(str(img_path))
@@ -1903,6 +1939,7 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
         idx_vis = idx_c[vis_mask]
 
         scores = (1.0 - 0.5 * (r_vis / radius)**2) / (np.maximum(d_vis, 0.5)**1.5)
+        scores = np.where(first_choice[vis_mask], scores, scores * FALLBACK_SCORE)
 
         min_top = np.min(top_scores[idx_vis], axis=1)
         can_insert = scores > min_top
@@ -1945,6 +1982,7 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
                                            calib_json_path=calib_json_path, include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
+        top_scores = first_choice_scores(top_scores)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)
 
         mask_1 = (n_obs == 1)
@@ -2346,7 +2384,8 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
         scale_x, scale_y = width / zbuf_w, height / zbuf_h
         ug = np.clip(np.floor(u / scale_x).astype(np.int32), 0, zbuf_w - 1)
         vg = np.clip(np.floor(v / scale_y).astype(np.int32), 0, zbuf_h - 1)
-        visible = visible_depths(distances, vg * zbuf_w + ug, zbuf_w, zbuf_h)
+        first_choice = visible_depths(distances, vg * zbuf_w + ug, zbuf_w, zbuf_h)
+        visible = first_choice | visible_on_slope(distances, vg * zbuf_w + ug, zbuf_w, zbuf_h)
         if masks_dir is not None:
             keep_mask = load_keep_mask(img_path, images_dir, view_masks)
             if keep_mask.shape != img_bgr.shape[:2]:
@@ -2356,6 +2395,7 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
             continue
         u_vis, v_vis = u[visible], v[visible]
         scores = (1.0 - 0.5 * (r_px[visible] / camera_radius) ** 2) / np.maximum(distances[visible], 0.5) ** 1.5
+        scores = np.where(first_choice[visible], scores, scores * FALLBACK_SCORE)
         idx_vis = point_indices[visible]
         can_insert = scores > np.min(top_scores[idx_vis], axis=1)
         if not np.any(can_insert):
@@ -2392,6 +2432,7 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
                                              include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
+        top_scores = first_choice_scores(top_scores)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)
 
         mask_1 = (n_obs == 1)
