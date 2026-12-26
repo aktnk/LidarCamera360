@@ -447,7 +447,7 @@ def add_remaining_views(points, point_times, time_window, views, top_scores, top
     ``marker``: colour_sky.SkyMarker."""
     from scipy.ndimage import distance_transform_edt
 
-    from raven_app.colour_sky import SKY, reach_px
+    from raven_app.colour_sky import reach_px
     from raven_app.photometric import apply_rgb
 
     def cells(u, v, width, height):
@@ -473,11 +473,12 @@ def add_remaining_views(points, point_times, time_window, views, top_scores, top
             x, y = np.floor(u).astype(int), np.floor(v).astype(int)
             if on_sky:
                 taps = np.stack([keep_mask[y, x], keep_mask[y, x + 1], keep_mask[y + 1, x], keep_mask[y + 1, x + 1]])
-                visible &= (taps > 0).all(0) & (taps == SKY).any(0)
+                lowest = taps.min(0)
+                visible &= (lowest > 0) & (lowest < 255)
                 if not visible.any():
                     continue
                 away, (row, column) = distance_transform_edt(keep_mask != 255, return_indices=True)
-                visible &= (away[y, x] <= reach_px(params[0], distances)) & (keep_mask[row[y, x], column[y, x]] == 255)
+                visible &= (away[y, x] <= reach_px(params[0], distances, lowest)) & (keep_mask[row[y, x], column[y, x]] == 255)
             else:
                 visible &= keep_samples(keep_mask, u, v)
             scores = (1.0 - 0.5 * r ** 2) / np.maximum(distances, 0.5) ** 1.5

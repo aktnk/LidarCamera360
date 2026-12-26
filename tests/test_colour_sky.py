@@ -5,7 +5,7 @@ import pytest
 
 from raven_app import openmvs_dense as od
 from raven_app import vulkan_engine
-from raven_app.colour_sky import SKY, SkyMarker, mark_sky, reach_px
+from raven_app.colour_sky import LEAVES, SKY, SkyMarker, find_leaves, mark_sky, reach_px
 from scripts import pipeline_auto_calibrator_and_colorizer as pipeline
 
 SIZE = 1200
@@ -85,13 +85,40 @@ def test_wires_keep_their_core_and_lose_their_blended_and_sharpened_rim():
         photo[:, column] = value
     seed = np.ones((400, 400), bool)
     seed[:, 190:212] = False
-    sky = mark_sky(photo, seed)[50:350]
+    sky = mark_sky(photo, seed)[50:350] == SKY
     assert not sky[:, 200:202].any()
     assert sky[:, [199, 202]].all() and sky[:, [197, 198, 203, 204]].all() and sky[:, 100:190].all()
 
 
 def test_reach_is_a_length_in_the_scene():
     np.testing.assert_allclose(reach_px(1000, np.array([1.0, 10.0, 1000.0])), [40, 25, 2])
+    np.testing.assert_allclose(reach_px(1000, np.array([20.0, 20.0]), np.array([SKY, LEAVES])), [12.5, 50])
+
+
+def test_pale_leaves_and_the_gaps_between_them_are_marked_only_in_foliage():
+    photo = np.full((400, 400, 3), SKY_BGR, np.uint8)
+    photo[200:] = (40, 75, 70)                                  # a tree: dark leaves,
+    photo[220:380:20, 100:300:20] = 250                         # gaps that sharpening made brighter than the sky
+    photo[230:380:20, 100:300:20] = (165, 160, 150)             # and leaves mixed with the sky
+    photo = cv2.dilate(photo, np.ones((5, 5), np.uint8))
+    seed = np.zeros((400, 400), bool)
+    seed[:180] = True
+    gaps, pale = np.s_[220:300:20, 100:300:20], np.s_[230:300:20, 100:300:20]
+    plain, leafy = mark_sky(photo, seed), mark_sky(photo, seed, ~seed)
+    assert not plain[gaps].any() and not plain[pale].any()
+    assert (leafy[gaps] == LEAVES).all() and (leafy[pale] == LEAVES).all()
+    assert not leafy[225:300:20, 110:300:20].any()
+
+
+def test_foliage_is_told_from_walls_and_wires():
+    rng = np.random.default_rng(0)
+    tree = rng.uniform(-1.5, 1.5, (1500, 3)) + [0, 10, 4]
+    a, b = (v.ravel() for v in np.meshgrid(np.arange(-5, 5, 0.12), np.arange(0, 5, 0.12)))
+    wall = np.column_stack([a, np.full(a.size, 5.0), b]) + rng.normal(0, 0.02, (a.size, 3))
+    wire = np.column_stack([np.arange(-20, 20, 0.12), np.full(334, -5.0), np.full(334, 6.0)])[:333]
+    leaves = find_leaves(np.vstack([tree, wall, wire]))
+    assert leaves[:1500].mean() > 0.95 and not leaves[1500:].any()
+    assert not find_leaves(tree[:10]).any()
 
 
 def test_cpu_colours_smeared_points_like_the_wall(street):

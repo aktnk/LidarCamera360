@@ -200,6 +200,7 @@ void main() {
                            texelFetch(cameraTexture, pixel + ivec2(1, 1), 0).a));
     if (usable == 0.0) return;
     bool on_sky = usable < 1.0;
+    bool in_leaves = usable > 0.3;
 
     // 1. Occlusion Check against Z-Buffer
     int ug = clamp(int(floor(u / zbuf_scale.x)), 0, zbuf_size.x - 1);
@@ -255,7 +256,7 @@ void main() {
         vec2 norm_uv = vec2((u + 0.5) / (zbuf_scale.x * float(zbuf_size.x)), (v + 0.5) / (zbuf_scale.y * float(zbuf_size.y)));
         vec3 sampled_rgb = texture(cameraTexture, norm_uv).rgb;
         if (on_sky) {
-            vec2 object = nearest_object(pixel, clamp(0.25 * intrinsics1.x / d, 2.0, 40.0));
+            vec2 object = nearest_object(pixel, clamp((in_leaves ? 1.0 : 0.25) * intrinsics1.x / d, 2.0, in_leaves ? 80.0 : 40.0));
             if (object.x < 0.0) return;
             sampled_rgb = texelFetch(cameraTexture, ivec2(object), 0).rgb;
         }

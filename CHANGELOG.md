@@ -18,7 +18,9 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   spot around the photo's time, so that something that moved does not get the background's colour.
 - **Poles, wires, roof edges and branches no longer take the colour of the sky.** Their points spread a little beyond
   the object and fell on the sky behind it. The sky is now found in every photo, and such a point takes the colour of
-  the nearest pixel of the object, at most 25 cm away, when no other photo shows the point itself.
+  the nearest pixel of the object, at most 25 cm away, when no other photo shows the point itself. In trees, told from
+  buildings by the scatter of their LiDAR points, sky between the leaves and leaves that are pale from it count as sky
+  too, and the colour may come from a leaf up to 1 m away.
 
 ---
 
