@@ -528,6 +528,29 @@ class UnifiedWorkflowView(QWidget):
         self.revisit_refinement_chk.setToolTip(tr("Eliminates duplicate walls, ghosting, and trajectory drift by optimizing revisit loops with pose-graph SLAM. Optional; adds processing time."))
         config_layout.addWidget(self.revisit_refinement_chk)
 
+        self.surface_refinement_chk = CheckBox(tr("Align repeatedly scanned surfaces (final trajectory refinement)"))
+        self.surface_refinement_chk.setChecked(True)
+        self.surface_refinement_chk.setToolTip(tr("Adjusts the trajectory until walls and ground scanned at different times coincide. Kept only if surfaces left out of the fit agree better."))
+        config_layout.addWidget(self.surface_refinement_chk)
+
+        lidar_calibration_row = QHBoxLayout()
+        lidar_calibration_row.addWidget(BodyLabel(tr("LiDAR angle correction:")))
+        self.lidar_calibration_combo = ComboBox()
+        self.lidar_calibration_combo.addItem(tr("Off"), userData="off")
+        self.lidar_calibration_combo.addItem(tr("Automatic (from this recording)"), userData="auto")
+        self.lidar_calibration_combo.addItem(tr("From file"), userData="file")
+        self.lidar_calibration_combo.setCurrentIndex(1)
+        self.lidar_calibration_combo.setToolTip(tr("Corrects constant angle and range errors of the scanner. Automatic estimates them, uses them only if they pass a check, and runs SLAM twice. The result is saved as lidar_calibration.json and can be reused for other recordings of the same scanner."))
+        self.lidar_calibration_input = LineEdit()
+        self.lidar_calibration_input.setPlaceholderText("lidar_calibration.json")
+        self.lidar_calibration_btn = PushButton(tr("Browse"))
+        self.lidar_calibration_btn.clicked.connect(self._browse_lidar_calibration)
+        self.lidar_calibration_combo.currentIndexChanged.connect(self._update_lidar_calibration_controls)
+        for widget in (self.lidar_calibration_combo, self.lidar_calibration_input, self.lidar_calibration_btn):
+            lidar_calibration_row.addWidget(widget)
+        config_layout.addLayout(lidar_calibration_row)
+        self._update_lidar_calibration_controls()
+
         self.remove_dynamic_chk = CheckBox(tr("Remove moving objects and people from the point cloud"))
         self.remove_dynamic_chk.setChecked(True)
         self._update_rig_tooltips()
@@ -1076,6 +1099,9 @@ class UnifiedWorkflowView(QWidget):
             "rig_refine": str(self.rig_refine_combo.currentData() or "photometric"),
             "time_window": float(self.time_window_spin.value()),
             "revisit_refinement": bool(self.revisit_refinement_chk.isChecked()),
+            "surface_refinement": bool(self.surface_refinement_chk.isChecked()),
+            "lidar_calibration": str(self.lidar_calibration_combo.currentData() or "off"),
+            "lidar_calibration_file": self.lidar_calibration_input.text().strip(),
             "remove_dynamic": bool(self.remove_dynamic_chk.isChecked()),
             "coverage_mode": str(self.coverage_mode_combo.currentData() or "auto"),
             "coverage_overlap": int(self.coverage_overlap_spin.value()),
@@ -1174,6 +1200,10 @@ class UnifiedWorkflowView(QWidget):
         _set_combo_data(self.rig_refine_combo, state.get("rig_refine", "photometric"), 0)
         self.time_window_spin.setValue(float(state.get("time_window", 6.0)))
         self.revisit_refinement_chk.setChecked(bool(state.get("revisit_refinement", True)))
+        # Projects saved before these options existed keep their SLAM.
+        self.surface_refinement_chk.setChecked(bool(state.get("surface_refinement", False)))
+        _set_combo_data(self.lidar_calibration_combo, state.get("lidar_calibration", "off"), 0)
+        self.lidar_calibration_input.setText(str(state.get("lidar_calibration_file", "")))
         self.remove_dynamic_chk.setChecked(bool(state.get("remove_dynamic", True)))
 
         _set_combo_data(self.coverage_mode_combo, state.get("coverage_mode", "auto"), 1)
@@ -2353,6 +2383,18 @@ class UnifiedWorkflowView(QWidget):
         temporary.write_text(json.dumps({"cameras": cameras}, indent=2), encoding="utf-8")
         temporary.replace(path)
 
+    def _update_lidar_calibration_controls(self, *_):
+        from_file = self.lidar_calibration_combo.currentData() == "file"
+        self.lidar_calibration_input.setEnabled(from_file)
+        self.lidar_calibration_btn.setEnabled(from_file)
+
+    def _browse_lidar_calibration(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Select a LiDAR calibration file"), "", "JSON files (*.json);;All files (*.*)"
+        )
+        if path:
+            self.lidar_calibration_input.setText(path)
+
     def _browse_photometric_params(self):
         path, _ = QFileDialog.getOpenFileName(
             self, tr("Select photometric parameter JSON"), "", "JSON files (*.json);;All files (*.*)"
@@ -3134,6 +3176,16 @@ class UnifiedWorkflowView(QWidget):
             args.append("--revisit-refinement")
         else:
             args.append("--no-revisit-refinement")
+        args.append("--surface-refinement" if self.surface_refinement_chk.isChecked() else "--no-surface-refinement")
+        if self.lio_switch.isChecked():
+            lidar_calibration = str(self.lidar_calibration_combo.currentData() or "off")
+            if lidar_calibration == "file":
+                lidar_calibration = self.lidar_calibration_input.text().strip()
+                if not Path(lidar_calibration).is_file():
+                    InfoBar.error(title=tr("Select a LiDAR calibration file"), content=lidar_calibration,
+                                  position=InfoBarPosition.TOP, parent=self)
+                    return
+            args.extend(["--lidar-calibration", lidar_calibration])
 
         if not self.auto_sync_chk.isChecked() and self.dt_input.text().strip():
             args.extend(["--dt", self.dt_input.text().strip()])

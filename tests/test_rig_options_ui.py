@@ -38,6 +38,8 @@ def test_workflow_passes_selected_profile_refinement_and_time_window(tmp_path):
         assert args[args.index("--profile") + 1] == default_profile
         assert "--remove-dynamic" in args
         assert "--revisit-refinement" in args
+        assert "--surface-refinement" in args
+        assert args[args.index("--lidar-calibration") + 1] == "auto"
         assert args[args.index("--coverage-mode") + 1] == "auto"
         assert args[args.index("--coverage-overlap") + 1] == "65"
         assert args[args.index("--coverage-views") + 1] == "3"

@@ -194,8 +194,10 @@ def compute_slam_signature(
     timelapse_profile: Any,
     revisit_refinement: bool,
     coarse_map_voxel_m: float | None = None,
+    lidar_calibration: str | None = None,
+    surface_refinement: bool = False,
 ) -> str:
-    return _sha256_json({
+    payload = {
         "bag": file_fingerprint(bag_path, hash_small_bytes=0, include_name=False),
         "lio": bool(lio),
         "lidar_topic": str(lidar_topic or ""),
@@ -203,7 +205,13 @@ def compute_slam_signature(
         "timelapse_profile": timelapse_profile,
         "revisit_refinement": bool(revisit_refinement),
         "coarse_map_voxel_m": None if coarse_map_voxel_m is None else round(float(coarse_map_voxel_m), 4),
-    })
+    }
+    # Added only when used, so the caches of projects without them stay valid.
+    if lidar_calibration:
+        payload["lidar_calibration"] = lidar_calibration
+    if surface_refinement:
+        payload["surface_refinement"] = True
+    return _sha256_json(payload)
 
 
 def compute_masks_signature(

@@ -759,7 +759,7 @@ def audit_workspace(project_dir) -> dict:
         files, size = _dir_stats(item)
         entry = {'name': item.name, 'is_dir': item.is_dir(), 'files': files, 'bytes': size}
         name = item.name
-        if item.is_dir() and name.startswith(('slam_raw_', 'slam_refined_')):
+        if item.is_dir() and name.startswith(('slam_raw_', 'slam_refined_', 'slam_finished_')):
             if name == active_slam_name:
                 core.append({**entry, 'role': 'active_slam'})
             else:

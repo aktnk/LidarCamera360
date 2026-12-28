@@ -269,6 +269,9 @@ def parse(argv=None):
     slam.add_argument('--calib','--calib-json',dest='calib_json',type=Path,default=None,help='Optional calibration JSON file')
     slam.add_argument('--output',type=Path,required=True)
     slam.add_argument('--threads',type=int,choices=range(1,257),metavar='1..256',default=min(4,os.cpu_count() or 1))
+    lcal=sub.add_parser('calibrate-lidar',help='Estimate the constant angle and range errors of the scanner from processed recordings')
+    lcal.add_argument('--dataset',type=Path,nargs='+',required=True,help='Workflow output folders whose SLAM ran without a LiDAR calibration')
+    lcal.add_argument('--output',type=Path,required=True,help='Calibration file to write, for workflow --lidar-calibration')
     cal=sub.add_parser('calibrate',help='Refine the rig and time offset of a processed dataset (photometric), without colorizing')
     cal.add_argument('--dataset',type=Path,required=True)
     cal.add_argument('--calib','--calib-json',type=Path,help='Initial calibration (default: the hardware profile)')
@@ -363,6 +366,11 @@ def parse(argv=None):
     wf.add_argument('--no-recalibrate',action='store_false',dest='recalibrate')
     wf.add_argument('--revisit-refinement',action='store_true',default=False,help='Enable global pose graph SLAM / revisit optimization (Loop Closure)')
     wf.add_argument('--no-revisit-refinement',action='store_false',dest='revisit_refinement')
+    wf.add_argument('--surface-refinement',action='store_true',default=False,
+                    help='After SLAM, adjust the trajectory until surfaces scanned more than once coincide; kept only if surfaces left out of the fit agree better')
+    wf.add_argument('--no-surface-refinement',action='store_false',dest='surface_refinement')
+    wf.add_argument('--lidar-calibration',default='off',metavar='off|auto|FILE',
+                    help='Correct constant angle and range errors of the scanner. auto: estimate them from this recording and use them only if they pass a check (runs SLAM twice); FILE: a lidar_calibration.json from an earlier run or from calibrate-lidar')
     wf.add_argument('--rebuild',nargs='+',choices=('slam','sfm','colorize','colmap','dense','mesh'),default=(),
                     help='Recompute these stages even when cached outputs exist')
     wf.add_argument('--no-photo-alignment',action='store_false',dest='photo_alignment',
@@ -1001,6 +1009,28 @@ def run(a):
         print(json.dumps({key: report.get(key) for key in ('status', 'reason', 'before', 'after',
                                                          'pose_shift_cm', 'pose_rotation_deg') if key in report}, indent=2))
         return 0 if report['status'] in ('accepted', 'skipped') else 1
+    if a.command=='calibrate-lidar':
+        import numpy as np
+        from raven_app.scanner_calibration import NAMES, save
+        from raven_app.slam_source import active_slam_dir
+        from raven_app.surface_adjustment import estimate_scanner_errors
+        accepted=[]
+        for dataset in a.dataset:
+            manifest=dataset/'active_slam.json'
+            if manifest.is_file() and json.loads(manifest.read_text(encoding='utf-8')).get('lidar_calibration'):
+                raise SystemExit(f'{dataset}: its scans were already corrected; give a run made with --lidar-calibration off')
+            print(f'[*] {dataset}',flush=True)
+            report=estimate_scanner_errors(active_slam_dir(dataset),log=lambda message: print(f'[*] {message}',flush=True))
+            if report['status']=='accepted': accepted.append(report['errors'])
+            else: print(f"[!] Not used: {report['status']}.")
+        if not accepted: raise SystemExit('No recording supports a LiDAR calibration; nothing was written.')
+        errors=np.mean(accepted,axis=0)
+        if len(accepted)>1:
+            spread=np.degrees(np.ptp([e[0] for e in accepted]))
+            print(f'[*] The elevation error differs by {spread:.2f} deg between the {len(accepted)} recordings.')
+        save(a.output,errors,recordings=len(accepted),per_recording=[dict(zip(NAMES,e)) for e in accepted])
+        print(f'[+] LiDAR calibration written: {a.output}')
+        return
     if a.command=='calibrate':
         from raven_app.profile_manager import resolve_profile
         from raven_app.photometric_rig import refine_rig
@@ -1220,6 +1250,8 @@ def run(a):
             image_bag_path=getattr(a, 'image_bag_path', None),
             use_image_bag=getattr(a, 'use_image_bag', False),
             revisit_refinement=getattr(a, 'revisit_refinement', False),
+            surface_refinement=getattr(a, 'surface_refinement', False),
+            lidar_calibration=getattr(a, 'lidar_calibration', 'off'),
             rebuild=tuple(getattr(a, 'rebuild', ()) or ()),
             densify=getattr(a, 'densify', 'off'),
             densify_preset=getattr(a, 'densify_preset', 'balanced'),

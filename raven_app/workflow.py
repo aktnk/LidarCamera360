@@ -3686,6 +3686,8 @@ def execute_unified_workflow(
     colmap_export_dir: Optional[Path] = None,
     revisit_refinement: bool = False,
     rebuild=(),
+    surface_refinement: bool = False,
+    lidar_calibration: str | Path = 'off',
     densify: str = 'off',
     densify_preset: str = 'balanced',
     dense_quality: str = 'balanced',
@@ -4176,6 +4178,18 @@ def execute_unified_workflow(
                 trj = txts[0]
         return pcd, trj
 
+    scanner_errors = None
+    calibration_mode = str(lidar_calibration or 'off')
+    if calibration_mode != 'off' and (not lio or slam_dir is not None):
+        print('[!] The LiDAR calibration needs LiDAR + IMU SLAM run here; it is ignored for this run.')
+        calibration_mode = 'off'
+    if calibration_mode not in ('off', 'auto'):
+        from raven_app.scanner_calibration import digest, load
+        scanner_errors = load(calibration_mode)
+        slam_inputs['lidar_calibration'] = calibration_mode = digest(scanner_errors)
+        run_record['lidar_calibration'] = {'status': 'from_file', 'file': str(lidar_calibration),
+                                           'errors': scanner_errors.tolist()}
+
     # The map voxel adapts only for the default Raven LIO profile; timelapse profiles and eagle.yaml set their own.
     base_config_text = base_config.read_text(encoding='utf-8', errors='replace')
     base_map_voxel = _yaml_number(base_config_text, 'voxel_size')
@@ -4203,13 +4217,14 @@ def execute_unified_workflow(
         slam_out = _slam_cache_dir(slam_inputs)
     raw_pcd, raw_trj = _slam_outputs(slam_out)
 
-    profile_marker = slam_out / 'workflow_config.json'
-    profile_matches = False
-    if timelapse_raven_profile and profile_marker.is_file():
+    def _profile_matches(directory):
         try:
-            profile_matches = json.loads(profile_marker.read_text(encoding='utf-8')) == expected_profile
+            return bool(timelapse_raven_profile and json.loads(
+                (directory / 'workflow_config.json').read_text(encoding='utf-8')) == expected_profile)
         except (OSError, ValueError):
-            profile_matches = False
+            return False
+
+    profile_matches = _profile_matches(slam_out)
 
     rebuild = set(rebuild or ())
     run_record['rebuild'] = sorted(rebuild)
@@ -4332,7 +4347,7 @@ def execute_unified_workflow(
                         lidar_topic=lidar_topic,
                         imu_topic=imu_topic,
                         image_topic="/camera_front/image_raw" if not lio else None,
-                        lio=lio, image_rotation_deg=vio_rotation
+                        lio=lio, image_rotation_deg=vio_rotation, scanner_errors=scanner_errors
                     )
                 except (BrokenPipeError, OSError):
                     pass
@@ -4353,6 +4368,64 @@ def execute_unified_workflow(
                 temporary_config.unlink(missing_ok=True)
         return _slam_outputs(slam_out)
 
+    def _refine_revisits():
+        """Loop closure of the current SLAM output, next to it; a failure is reported, not raised."""
+        from raven_app.slam_refinement import refine, VERSION
+        refinement_dir = output_dir / (f'slam_refined_{VERSION}_'
+                                      f'{raw_pcd.stat().st_mtime_ns}_{raw_trj.stat().st_mtime_ns}')
+        try:
+            return refinement_dir, refine(slam_out, refinement_dir, log=lambda message: print(f'[*] {message}', flush=True))
+        except Exception as exc:
+            print(f'[!] Warning: Global SLAM refinement failed ({exc}); retaining raw SLAM geometry.', flush=True)
+            return refinement_dir, {'status': 'rejected_geometry', 'failure_reason': str(exc), 'error': True}
+
+    def _calibrate_scanner():
+        """Scanner errors estimated from this recording, or None; runs the uncorrected SLAM first if needed."""
+        from raven_app.scanner_calibration import NAMES, save
+        from raven_app.surface_adjustment import VERSION as ADJUSTMENT, estimate_scanner_errors
+        record_file = output_dir / 'lidar_calibration_report.json'
+        source = {'slam': slam_out.name, 'method': ADJUSTMENT}
+        report = None
+        if record_file.is_file() and 'slam' not in rebuild:
+            try:
+                report = json.loads(record_file.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                report = None
+            if not report or report.get('source') != source:
+                report = None
+        if report is None:
+            print('[*] Estimating the LiDAR calibration from this recording (SLAM runs once more if it is used)...')
+            pcd, trajectory = _slam_outputs(slam_out)
+            if (not (pcd.is_file() and trajectory.is_file()) or 'slam' in rebuild or level_interrupted(slam_out)
+                    or (timelapse_raven_profile and not profile_matches)):
+                pcd, trajectory = _run_slam_engine(slam_out)
+            cap_share = slam_velocity_cap_share(trajectory, slam_max_velocity)
+            if cap_share is not None and cap_share > SLAM_RUNAWAY_CAP_SHARE:
+                report = {'status': 'slam_diverged', 'errors': None}
+            else:
+                try:
+                    # leveled now, so that this loop closure is reused if the calibration is not used
+                    level_slam_output(slam_out, pcd, trajectory, log=lambda message: print(message, flush=True))
+                    refined_dir, refined = _refine_revisits()
+                    source_dir = refined_dir if refined.get('status') == 'accepted' else slam_out
+                    report = estimate_scanner_errors(source_dir, log=lambda message: print(f'[*] {message}', flush=True))
+                except Exception as exc:
+                    print(f'[!] Warning: the LiDAR calibration failed ({exc}); the scans are used as recorded.', flush=True)
+                    report = {'status': 'failed', 'reason': str(exc), 'errors': None}
+            report['source'] = source
+            if report['status'] != 'failed':
+                record_file.write_text(json.dumps(report, indent=2), encoding='utf-8')
+        run_record['lidar_calibration'] = report
+        if report['status'] != 'accepted':
+            print(f"[*] No LiDAR calibration used ({report['status']}).")
+            return None
+        errors = np.asarray(report['errors'], float)
+        save(output_dir / 'lidar_calibration.json', errors, scanner=scanner or None, recordings=1)
+        print('[+] LiDAR calibration accepted: ' + ', '.join(
+            f'{name} {value*100:+.1f} cm' if name == 'range_m' else f'{name} {math.degrees(value):+.2f} deg'
+            for name, value in zip(NAMES, errors)))
+        return errors
+
     if not imported_slam and raw_pcd.is_file() and level_interrupted(slam_out):
         print('[*] The SLAM output was left half-leveled by an interrupted run; recomputing it.')
     slam_sig = compute_slam_signature(
@@ -4363,6 +4436,8 @@ def execute_unified_workflow(
         timelapse_profile=slam_inputs.get('timelapse_profile'),
         revisit_refinement=bool(revisit_refinement),
         coarse_map_voxel_m=slam_inputs.get('coarse_map_voxel_m'),
+        lidar_calibration=None if calibration_mode == 'off' else calibration_mode,
+        surface_refinement=bool(surface_refinement),
     )
     slam_reused = False
     slam_cached_from_archive = False
@@ -4377,6 +4452,16 @@ def execute_unified_workflow(
                 slam_reused = True
                 slam_cached_from_archive = True
                 print(f"[*] Reusing cached SLAM from .lc360 project ({slam_out.name}).")
+    if calibration_mode == 'auto' and not slam_cached_from_archive:
+        scanner_errors = _calibrate_scanner()
+        if scanner_errors is not None:
+            from raven_app.scanner_calibration import digest
+            slam_inputs['lidar_calibration'] = digest(scanner_errors)
+            slam_out = _slam_cache_dir(slam_inputs)
+            raw_pcd, raw_trj = _slam_outputs(slam_out)
+        else:
+            rebuild = set(rebuild) - {'slam'}  # just computed for the estimate
+        profile_matches = _profile_matches(slam_out)
     if not slam_reused:
         if imported_slam or (raw_pcd.is_file() and raw_trj.is_file() and 'slam' not in rebuild and (
                 not timelapse_raven_profile or profile_matches) and not level_interrupted(slam_out)):
@@ -4429,16 +4514,9 @@ def execute_unified_workflow(
                                          'reason': 'the imported SLAM output has no scan provenance (scan_ranges.csv)'}
         print('[*] Revisit refinement skipped: the imported SLAM has no scan_ranges.csv; colorization runs ungated.')
     elif lio and revisit_refinement:
-        from raven_app.slam_refinement import refine, VERSION
         if not (slam_out / 'scan_ranges.csv').is_file():
             raise RuntimeError('SLAM output lacks exact scan provenance; recompute the raw SLAM in a fresh output directory')
-        refinement_dir = output_dir / (f'slam_refined_{VERSION}_'
-                                      f'{raw_pcd.stat().st_mtime_ns}_{raw_trj.stat().st_mtime_ns}')
-        try:
-            refinement = refine(slam_out, refinement_dir, log=lambda message: print(f'[*] {message}', flush=True))
-        except Exception as exc:
-            print(f'[!] Warning: Global SLAM refinement failed ({exc}); retaining raw SLAM geometry.', flush=True)
-            refinement = {'status': 'rejected_geometry', 'failure_reason': str(exc), 'error': True}
+        refinement_dir, refinement = _refine_revisits()
         run_record['slam_refinement'] = refinement
         _persist_workflow_run(output_dir, run_record)
         if refinement.get('status') == 'accepted':
@@ -4458,9 +4536,32 @@ def execute_unified_workflow(
         run_record['slam_refinement'] = {'status': 'unsupported_visual_mode',
                                           'reason': 'Exact world-frame scan provenance requires LiDAR + IMU mode'}
         print('[*] Global revisit correction requires LiDAR + IMU mode.')
+    run_record['surface_refinement'] = {'status': 'skipped_by_user'}
+    if surface_refinement and slam_cached_from_archive:
+        run_record['surface_refinement'] = {'status': 'cached_from_archive'}
+    elif surface_refinement and not (slam_out / 'scan_ranges.csv').is_file():
+        run_record['surface_refinement'] = {'status': 'unsupported', 'reason': 'no scan provenance (scan_ranges.csv)'}
+        print('[*] Surface refinement skipped: this SLAM output has no scan_ranges.csv.')
+    elif surface_refinement:
+        from raven_app.surface_adjustment import VERSION as ADJUSTMENT, finish_trajectory
+        finished_dir = output_dir / f'slam_finished_{ADJUSTMENT}_{raw_pcd.stat().st_mtime_ns}_{raw_trj.stat().st_mtime_ns}'
+        try:
+            finished = finish_trajectory(slam_out, finished_dir, log=lambda message: print(f'[*] {message}', flush=True))
+        except Exception as exc:
+            print(f'[!] Warning: surface refinement failed ({exc}); keeping the trajectory as it was.', flush=True)
+            finished = {'status': 'failed', 'reason': str(exc)}
+        run_record['surface_refinement'] = finished
+        if finished['status'] == 'accepted':
+            slam_out, raw_pcd, raw_trj = finished_dir, Path(finished['output_pcd']), Path(finished['output_trajectory'])
+            print('[+] Surface refinement accepted.')
+        else:
+            print(f"[*] Surface refinement not used ({finished['status']}).")
+        _persist_workflow_run(output_dir, run_record)
     active_manifest = output_dir / 'active_slam.json'
     active_data = {'relative_directory': str(slam_out.relative_to(output_dir)),
-                   'refinement_status': run_record['slam_refinement']['status']}
+                   'refinement_status': run_record['slam_refinement']['status'],
+                   'surface_refinement_status': run_record['surface_refinement']['status'],
+                   'lidar_calibration': slam_inputs.get('lidar_calibration')}
     active_temp = output_dir / '.active_slam.tmp'
     active_temp.write_text(json.dumps(active_data, indent=2), encoding='utf-8')
     active_temp.replace(active_manifest)
@@ -4486,6 +4587,7 @@ def execute_unified_workflow(
         record_stage(output_dir, 'slam', slam_sig, meta={
             'dir': slam_out.name,
             'refined': bool(revisit_refinement),
+            'surface_refined': run_record['surface_refinement']['status'] == 'accepted',
         })
     if slam_reused:
         emit_step_cached('slam', 'FAST-LIVO2 SLAM', f'Reusing {slam_out.name}')

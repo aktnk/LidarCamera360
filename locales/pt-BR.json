@@ -906,5 +906,12 @@
   "Exporting LichtFeld Studio package...": "Exportando pacote LichtFeld Studio...",
   "Exporting LichtFeld Studio": "Exportando LichtFeld Studio",
   "Packaging LichtFeld Studio output(s) in background. See progress in console.": "Empacotando saída(s) do LichtFeld Studio em segundo plano. Acompanhe o progresso no console.",
-  "Left drag: orbit  •  Right/middle drag: pan  •  Wheel: zoom  •  Ctrl+Z/Y: undo/redo  •  F: fit  •  1-7: views  •  +/-: point size  •  C: color  •  Enter: polyline  •  Esc: cancel": "Arraste esquerdo: orbitar  •  Arraste direito/meio: mover câmera  •  Roda: zoom  •  Ctrl+Z/Y: desfazer/refazer  •  F: enquadrar  •  1-7: vistas  •  +/-: tamanho do ponto  •  C: cor  •  Enter: polilinha  •  Esc: cancelar"
+  "Left drag: orbit  •  Right/middle drag: pan  •  Wheel: zoom  •  Ctrl+Z/Y: undo/redo  •  F: fit  •  1-7: views  •  +/-: point size  •  C: color  •  Enter: polyline  •  Esc: cancel": "Arraste esquerdo: orbitar  •  Arraste direito/meio: mover câmera  •  Roda: zoom  •  Ctrl+Z/Y: desfazer/refazer  •  F: enquadrar  •  1-7: vistas  •  +/-: tamanho do ponto  •  C: cor  •  Enter: polilinha  •  Esc: cancelar",
+  "Align repeatedly scanned surfaces (final trajectory refinement)": "Alinhar superfícies escaneadas mais de uma vez (refinamento final da trajetória)",
+  "Adjusts the trajectory until walls and ground scanned at different times coincide. Kept only if surfaces left out of the fit agree better.": "Ajusta a trajetória até que paredes e chão escaneados em momentos diferentes coincidam. Só é mantido se as superfícies fora do ajuste também concordarem melhor.",
+  "LiDAR angle correction:": "Correção angular do LiDAR:",
+  "Automatic (from this recording)": "Automática (a partir desta gravação)",
+  "From file": "De um arquivo",
+  "Corrects constant angle and range errors of the scanner. Automatic estimates them, uses them only if they pass a check, and runs SLAM twice. The result is saved as lidar_calibration.json and can be reused for other recordings of the same scanner.": "Corrige erros constantes de ângulo e distância do scanner. O modo automático os estima, só os usa se passarem na verificação e executa o SLAM duas vezes. O resultado é salvo em lidar_calibration.json e pode ser reutilizado em outras gravações do mesmo scanner.",
+  "Select a LiDAR calibration file": "Selecione um arquivo de calibração do LiDAR"
 }

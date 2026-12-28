@@ -226,7 +226,7 @@ def detect_bag_topics(paths, default_lidar=None, default_imu=None, default_cam=N
 
 def export_bags(paths, stream, *, lidar_topic=None, imu_topic=None,
                 image_topic=None, lio=False, time_field='timestamp',
-                time_unit='seconds', time_origin='first-point', image_rotation_deg=0):
+                time_unit='seconds', time_origin='first-point', image_rotation_deg=0, scanner_errors=None):
     from rosbags.highlevel import AnyReader
     import math
     last={}
@@ -269,6 +269,9 @@ def export_bags(paths, stream, *, lidar_topic=None, imu_topic=None,
                 n = 6
             elif kind == 2:
                 data, n = cloud_payload(msg, time_field, time_unit, time_origin, raw=raw, msgtype=c.msgtype)
+                if scanner_errors is not None:
+                    from raven_app.scanner_calibration import correct_payload
+                    data = correct_payload(data, scanner_errors)
             else:
                 data = image_payload(msg, image_rotation_deg)
                 n = len(data)

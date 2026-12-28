@@ -6,6 +6,21 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
+## [Unreleased]
+
+### 📐 LiDAR geometry
+- **Constant angle and range errors of the scanner are corrected** (`workflow --lidar-calibration auto|FILE`, "LiDAR angle
+  correction" in the app). `auto` estimates them from surfaces the recording scanned more than once and runs SLAM again on
+  the corrected scans, only if they explain surfaces left out of the fit better than drift alone. Three recordings of one
+  Raven gave 0.30, 0.27 and 0.33 degrees. `calibrate-lidar` averages several recordings into one file.
+- **The trajectory is finished on repeated surfaces** (`--surface-refinement`): walls and ground scanned at different times
+  are made to coincide. One fifth of the area is left out and decides whether the result is used. Points of the
+  held-out area more than 3 cm apart went from 26 to 5 % and from 24 to 11 % on two recordings, 3.0 to 2.9 % on a third
+  that was already consistent.
+- Both are off by default on the command line and on for new projects in the app; saved projects keep their SLAM.
+
+---
+
 ## [v0.5.0] - 2026-11-25
 
 ### 🧭 True north and georeferencing
